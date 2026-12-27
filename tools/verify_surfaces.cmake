@@ -43,7 +43,17 @@ set(REQUIRED_SURFACES
   protocol/test_message_roundtrip.cpp
   multiprocess/test_publisher_processes.cpp
   multiprocess/test_coordinator_restart.cpp
-  scale/test_indexed_lookup.cpp)
+  scale/test_indexed_lookup.cpp
+  contract/test_contract_engine.cpp
+  contract/test_contract_stores.cpp
+  contract/test_contract_classifier.cpp
+  contract/test_contract_coordinator.cpp
+  contract/test_contract_codec.cpp
+  contract/test_contract_snapshot.cpp
+  contract/test_contract_files.cpp
+  contract/test_contract_transport.cpp
+  contract/test_contract_service.cpp
+  contract/test_contract_tools.cpp)
 
 set(MISSING "")
 foreach(surface IN LISTS REQUIRED_SURFACES)

@@ -58,6 +58,11 @@ class Socket {
 
   void close() noexcept;
 
+  // Ends every blocking call on this socket, also one that another thread is waiting in, without
+  // giving up the descriptor.  Closing it under that thread instead would let it continue on a
+  // number that the operating system may already have given to another connection.
+  void interrupt() noexcept;
+
   // Half-closes the send direction, which lets a peer observe end of stream while the
   // local side can still drain what the peer already sent.  This is what the
   // shutdown path uses, because a hard close can discard buffered data.
@@ -111,6 +116,11 @@ class Socket {
   // reachable: a socket that connects successfully in one process and then fails with
   // "subsystem has not been acquired" in another, purely because of which helper was called.
   bool holds_subsystem_ = false;
+
+  // True when this socket keeps the operating system's socket library loaded on its own account.
+  // Listeners and connected sockets do: they may outlive the component that created them, and the
+  // library must not be unloaded under them when that component releases its reference.
+  bool holds_library_ = false;
 
   std::uintptr_t handle_ = kInvalidHandle;
 };

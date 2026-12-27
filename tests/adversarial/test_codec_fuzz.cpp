@@ -58,7 +58,6 @@ using aifc::Status;
 }
 
 constexpr std::uint32_t kRecordBound = aifc::kMaxBlobBytes;
-constexpr std::uint32_t kMessageBound = aifc::kMaxFramePayload;
 
 [[nodiscard]] std::string hex_dump(const std::uint8_t* data, std::size_t size,
                                    std::size_t limit = 64) {
@@ -132,23 +131,18 @@ void flip_bit(ByteBuffer& bytes, std::size_t offset, std::size_t bit) {
 }
 
 [[nodiscard]] bool is_documented_refusal(ErrorCode code) {
-  switch (code) {
-    case ErrorCode::MALFORMED_RECORD:
-    case ErrorCode::MALFORMED_INPUT:
-    case ErrorCode::MALFORMED_FRAME:
-    case ErrorCode::CAPACITY_EXCEEDED:
-    case ErrorCode::UNSUPPORTED_VERSION:
-    case ErrorCode::CORRUPT_STATE:
-    case ErrorCode::INTEGRITY_FAILURE:
-    case ErrorCode::TRAILING_GARBAGE:
-    case ErrorCode::OUT_OF_RANGE:
-    case ErrorCode::ARITHMETIC_OVERFLOW:
-    case ErrorCode::DUPLICATE_IDENTITY:
-    case ErrorCode::INVALID_ARGUMENT:
-      return true;
-    default:
-      return false;
-  }
+  return code == ErrorCode::MALFORMED_RECORD ||
+         code == ErrorCode::MALFORMED_INPUT ||
+         code == ErrorCode::MALFORMED_FRAME ||
+         code == ErrorCode::CAPACITY_EXCEEDED ||
+         code == ErrorCode::UNSUPPORTED_VERSION ||
+         code == ErrorCode::CORRUPT_STATE ||
+         code == ErrorCode::INTEGRITY_FAILURE ||
+         code == ErrorCode::TRAILING_GARBAGE ||
+         code == ErrorCode::OUT_OF_RANGE ||
+         code == ErrorCode::ARITHMETIC_OVERFLOW ||
+         code == ErrorCode::DUPLICATE_IDENTITY ||
+         code == ErrorCode::INVALID_ARGUMENT;
 }
 
 void fail_unexpected_code(const std::string& context, ErrorCode code) {
@@ -525,10 +519,10 @@ struct MessageCodec {
                         << " contradictions, beyond the codec bound of "
                         << aifc::kMaxCollectionCount);
     }
-    for (const aifc::EvidenceCitation& citation : decoded.citations) {
-      if (static_cast<unsigned>(citation.disposition) > 9U) {
+    for (const aifc::EvidenceCitation& entry : decoded.citations) {
+      if (static_cast<unsigned>(entry.disposition) > 9U) {
         AIFC_FAIL(context << ": decoded citation disposition "
-                          << static_cast<unsigned>(citation.disposition)
+                          << static_cast<unsigned>(entry.disposition)
                           << " is outside the defined range");
       }
     }

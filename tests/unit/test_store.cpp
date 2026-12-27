@@ -1385,7 +1385,7 @@ AIFC_TEST("store/classification_index: revocations, contradictions and supersess
     AIFC_CHECK(none_for_other.value().empty());
   }
   // The per flow contradiction bound is enforced.
-  for (int repeat = 0; repeat < 4; ++repeat) {
+  for (aifc::Tick repeat = 0; repeat < 4; ++repeat) {
     AIFC_CHECK_OK(index.record_contradiction(flow, contradiction, 2 + repeat));
   }
   const auto bounded = index.contradictions_for(flow);

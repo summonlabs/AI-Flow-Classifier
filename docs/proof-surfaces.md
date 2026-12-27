@@ -108,6 +108,17 @@ Every property test prints the seed on failure so the failure can be replayed ex
 | --- | --- |
 | `test_indexed_lookup.cpp` | Per-classification cost does not grow with the size of the runtime: the same probe flows are measured against a population of 512 and then 8704, and the ratio must stay far below what a per-flow scan would produce. Also asserts that derived flow identities are unique across thousands of flows and that batch classification is bounded by policy and reports per-key failures without failing as a whole. |
 
+### contract/ — one case for each promise that was once broken
+
+| File | Proves |
+| --- | --- |
+| `test_contract_engine.cpp` | Digests of any length are different digests; the rule that decided is the rule the explanation names; the deciding candidate is always cited. |
+| `test_contract_stores.cpp` | A session has the ceiling it was admitted at; an incarnation lives as long as one of its sessions; a revocation is not pushed out by withdrawals; every bound holds at zero as well. |
+| `test_contract_classifier.cpp` | A new policy keeps revocations and applies its bounds; a refused replay changes nothing; only an open, live session revokes or withdraws; silence ends authority without anybody sweeping. |
+| `test_contract_coordinator.cpp` | The identity of a session cannot change; an acknowledgement is durable and is never overwritten by an older image; an epoch is handed out once; a policy keeps its generation over a restart. |
+| `test_contract_codec.cpp`, `test_contract_snapshot.cpp`, `test_contract_files.cpp` | Encoded records and images are read back as they were written or refused with a reason, and a failed write leaves the previous file in place. |
+| `test_contract_transport.cpp`, `test_contract_service.cpp`, `test_contract_tools.cpp` | Frames, connections and shutdown keep their promises under failure, and the program reports a failure as a failure. |
+
 ### tests/downstream_consumer/
 
 An independent CMake project that is **not part of this build**. It is configured separately

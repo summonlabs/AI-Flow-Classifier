@@ -5,6 +5,7 @@
 #include "ai_flow_classifier/io/files.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -38,10 +39,11 @@ namespace {
 [[nodiscard]] std::wstring to_wide(std::string_view utf8) {
   if (utf8.empty()) return std::wstring();
   const int needed =
-      ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+      ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                            static_cast<int>(utf8.size()), nullptr, 0);
   if (needed <= 0) return std::wstring();
   std::wstring wide(static_cast<std::size_t>(needed), L'\0');
-  const int written = ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+  const int written = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
                                             static_cast<int>(utf8.size()), wide.data(), needed);
   if (written != needed) return std::wstring();
   return wide;
@@ -52,6 +54,41 @@ namespace {
 }
 
 #endif
+
+// Paths are UTF-8 everywhere in this file.  std::filesystem reads and writes narrow strings in the
+// system code page on Windows, which names a different file or throws for a name outside it, so the
+// conversion is done here in both directions.
+[[nodiscard]] std::filesystem::path to_path(std::string_view utf8) {
+#if defined(AIFC_PLATFORM_WINDOWS)
+  return std::filesystem::path(to_wide(utf8));
+#else
+  return std::filesystem::path(std::string(utf8));
+#endif
+}
+
+[[nodiscard]] std::string to_utf8(const std::filesystem::path& path) {
+#if defined(AIFC_PLATFORM_WINDOWS)
+  const std::wstring& wide = path.native();
+  if (wide.empty()) return std::string();
+  const int length = static_cast<int>(wide.size());
+  const int needed =
+      ::WideCharToMultiByte(CP_UTF8, 0, wide.data(), length, nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return std::string();
+  std::string out(static_cast<std::size_t>(needed), '\0');
+  (void)::WideCharToMultiByte(CP_UTF8, 0, wide.data(), length, out.data(), needed, nullptr, nullptr);
+  return out;
+#else
+  return path.string();
+#endif
+}
+
+[[nodiscard]] unsigned long process_id() noexcept {
+#if defined(AIFC_PLATFORM_WINDOWS)
+  return ::GetCurrentProcessId();
+#else
+  return static_cast<unsigned long>(::getpid());
+#endif
+}
 
 }  // namespace
 
@@ -343,8 +380,12 @@ Status create_directories(std::string_view path) {
   if (path.empty()) {
     return Status::failure(ErrorCode::INVALID_ARGUMENT, "directory path is empty");
   }
+  const std::filesystem::path directory = to_path(path);
+  if (directory.empty()) {
+    return Status::failure(ErrorCode::INVALID_ARGUMENT, "directory path is not valid UTF-8");
+  }
   std::error_code error;
-  std::filesystem::create_directories(std::filesystem::path(std::string(path)), error);
+  std::filesystem::create_directories(directory, error);
   if (error) {
     return io_failure("create_directories", path, error.message());
   }
@@ -369,9 +410,16 @@ Status atomic_replace(std::string_view path, const std::uint8_t* data, std::size
   // The temporary lives in the same directory as the destination so that the final
   // move is a same-volume rename, the only operation that is atomic on both
   // supported platforms.
+  //
+  // Time and content do not make the name unique: two threads or processes that write the same
+  // content in the same millisecond would share one temporary, and one of them could rename it while
+  // the other is still filling it.
+  static std::atomic<std::uint64_t> counter{0};
   const std::string temporary =
       path_with_suffix(destination, ".tmp-" + std::to_string(wall_clock_unix_millis()) + "-" +
-                                       std::to_string(stable_hash_bytes(data, length)));
+                                       std::to_string(stable_hash_bytes(data, length)) + "-" +
+                                       std::to_string(process_id()) + "-" +
+                                       std::to_string(counter.fetch_add(1)));
 
   {
     Result<File> file = File::open(temporary, OpenMode::kCreateTruncate);
@@ -451,14 +499,16 @@ Status atomic_replace(std::string_view path, const std::uint8_t* data, std::size
 Result<std::vector<std::string>> list_directory(std::string_view path) {
   std::vector<std::string> out;
   std::error_code error;
-  std::filesystem::directory_iterator iterator(std::filesystem::path(std::string(path)), error);
+  std::filesystem::directory_iterator iterator(to_path(path), error);
+  while (!error && iterator != std::filesystem::directory_iterator()) {
+    std::error_code entry_error;
+    if (iterator->is_regular_file(entry_error) && !entry_error) {
+      out.push_back(to_utf8(iterator->path().filename()));
+    }
+    iterator.increment(error);
+  }
   if (error) {
     return io_failure("directory_iterator", path, error.message());
-  }
-  for (const std::filesystem::directory_entry& entry : iterator) {
-    std::error_code entry_error;
-    if (!entry.is_regular_file(entry_error) || entry_error) continue;
-    out.push_back(entry.path().filename().string());
   }
   std::sort(out.begin(), out.end());
   return out;

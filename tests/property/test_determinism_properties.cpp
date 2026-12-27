@@ -348,9 +348,10 @@ enum class MutationKind : std::uint8_t {
       return "evidence_generation";
     case MutationKind::Topic:
       return "metadata_topic";
-    default:
-      return "publisher_identity";
+    case MutationKind::Publisher:
+      break;
   }
+  return "publisher_identity";
 }
 
 [[nodiscard]] aifc::SemanticClass other_class(aifc::SemanticClass current) {
@@ -366,12 +367,15 @@ enum class MutationKind : std::uint8_t {
       return aifc::EvidenceSource::COORDINATOR_CORRELATED;
     case aifc::EvidenceSource::COORDINATOR_CORRELATED:
       return aifc::EvidenceSource::TOPOLOGY_CORRELATED;
-    default:
+    case aifc::EvidenceSource::TOPOLOGY_CORRELATED:
+    case aifc::EvidenceSource::HEURISTIC:
+    case aifc::EvidenceSource::UNKNOWN:
       // TOPOLOGY_CORRELATED is the weakest source this file submits.  The rank beneath it is
       // HEURISTIC, and a heuristic submission is refused unless the policy declares an enabled
       // adapter and the submission cites a declared hint, so there is no weaker reachable source.
       return aifc::EvidenceSource::UNKNOWN;
   }
+  return aifc::EvidenceSource::UNKNOWN;
 }
 
 // Applies one mutation to one record of the request.  Returns false when the mutation is not
@@ -396,13 +400,14 @@ enum class MutationKind : std::uint8_t {
     case MutationKind::Topic:
       spec.topic += "-mutated";
       return true;
-    default: {
+    case MutationKind::Publisher: {
       const std::uint32_t replacement = kSparePeerBase + spec.peer;
       spec.peer = replacement;
       request.peer_order.push_back(replacement);
       return true;
     }
   }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

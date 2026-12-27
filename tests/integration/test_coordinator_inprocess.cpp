@@ -219,7 +219,7 @@ void check_error(const aifc::CoordinatorResponse& response, aifc::ErrorCode expe
 // driven without the canonical encoder (which refuses to produce an invalid frame at all).
 [[nodiscard]] aifc::ByteBuffer raw_frame(std::uint16_t version, std::uint16_t kind,
                                          const aifc::ByteBuffer& payload) {
-  aifc::ByteBuffer out(aifc::kFrameHeaderBytes + payload.size(), 0U);
+  aifc::ByteBuffer out(aifc::kFrameHeaderBytes, 0U);
   std::memcpy(out.data(), aifc::kFrameMagic, sizeof(aifc::kFrameMagic));
   aifc::store_u16_le(out.data() + 4, version);
   aifc::store_u16_le(out.data() + 6, kind);
@@ -229,10 +229,9 @@ void check_error(const aifc::CoordinatorResponse& response, aifc::ErrorCode expe
   aifc::store_u64_le(out.data() + 28, 0U);
   aifc::store_u32_le(out.data() + 36, static_cast<std::uint32_t>(payload.size()));
   aifc::store_u32_le(out.data() + 40, 0U);
-  if (!payload.empty()) {
-    std::memcpy(out.data() + aifc::kFrameHeaderBytes, payload.data(), payload.size());
-  }
-  aifc::store_u32_le(out.data() + 40, aifc::crc32(out.data(), out.size()));
+  out.insert(out.end(), payload.begin(), payload.end());
+  const std::uint32_t checksum = aifc::crc32(out.data(), out.size());
+  aifc::store_u32_le(out.data() + 40, checksum);
   return out;
 }
 

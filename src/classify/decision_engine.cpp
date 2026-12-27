@@ -114,7 +114,7 @@ struct RankKey {
   record.accepted_epoch = epoch;
   record.accepted_seq = 0;
   record.accepted_tick = tick;
-  record.fresh_until = tick == kTickNone ? kTickNone : tick + freshness_window;
+  record.fresh_until = tick == kTickNone ? kTickNone : deadline_after(tick, freshness_window);
   record.semantic = contract.declared_class;
   record.source = contract.derived_source;
   record.state = EvidenceState::EVIDENCE_CURRENT;
@@ -124,6 +124,25 @@ struct RankKey {
   record.metadata.reason = "derived from active contract " + contract.id.value();
   record.content_digest = compute_evidence_digest(record);
   return record;
+}
+
+// Names the rule of the total order that decided between two records.
+[[nodiscard]] std::string deciding_rule(const EvidenceRecord& winner, const EvidenceRecord& loser) {
+  const RankKey won = rank_of(winner);
+  const RankKey lost = rank_of(loser);
+  if (won.source != lost.source) {
+    return "evidence precedence: source rank " + std::to_string(static_cast<unsigned>(won.source)) +
+           " outranks " + std::to_string(static_cast<unsigned>(lost.source));
+  }
+  const std::string equal_rank = " at equal source rank " + std::to_string(static_cast<unsigned>(won.source));
+  if (won.workload_generation != lost.workload_generation) {
+    return "evidence precedence: workload generation " + std::to_string(won.workload_generation) +
+           " outranks " + std::to_string(lost.workload_generation) + equal_rank;
+  }
+  if (won.accepted_seq != lost.accepted_seq) {
+    return "evidence precedence: the later accepted record wins" + equal_rank;
+  }
+  return "evidence precedence: the smaller evidence id wins" + equal_rank;
 }
 
 [[nodiscard]] bool record_matches_flow(const EvidenceRecord& record, const FlowRecord& flow) {
@@ -137,7 +156,7 @@ bool evidence_outranks(const EvidenceRecord& left, const EvidenceRecord& right) 
 }
 
 Digest256 compute_evidence_set_digest(const DecisionInput& input) {
-  BufferWriter writer(kMaxBlobBytes);
+  BufferWriter writer(kDigestInputBytes);
   Status status = writer.put_u8(1U);
   if (status) status = writer.put_u64(input.flow.id.hi);
   if (status) status = writer.put_u64(input.flow.id.lo);
@@ -224,6 +243,8 @@ Classification DecisionEngine::decide(const DecisionInput& input) const {
       // defined.  The store refuses this too; the engine refuses to guess.
       candidate.disposition = EvidenceDisposition::REJECTED;
       candidate.detail = "duplicate evidence identity in the considered set";
+      candidate.record.state = EvidenceState::EVIDENCE_REJECTED;  // it neither agrees nor disagrees
+      candidate.record.state_reason = candidate.detail;
       candidates.push_back(std::move(candidate));
       continue;
     }
@@ -429,10 +450,7 @@ Classification DecisionEngine::decide(const DecisionInput& input) const {
       contradiction.right_id = candidate->record.id;
       contradiction.right_class = candidate->record.semantic;
       contradiction.right_source = candidate->record.source;
-      contradiction.resolved_by =
-          "evidence precedence: source rank " +
-          std::to_string(static_cast<unsigned>(source_rank(winner->record.source))) + " outranks " +
-          std::to_string(static_cast<unsigned>(source_rank(candidate->record.source)));
+      contradiction.resolved_by = deciding_rule(winner->record, candidate->record);
       result.contradictions.push_back(std::move(contradiction));
     }
 
@@ -498,7 +516,10 @@ Classification DecisionEngine::decide(const DecisionInput& input) const {
     const auto is_decisive = [](const EvidenceCitation& citation) {
       return citation.disposition == EvidenceDisposition::SELECTED ||
              citation.disposition == EvidenceDisposition::CONTRADICTING ||
-             citation.disposition == EvidenceDisposition::CORROBORATING;
+             citation.disposition == EvidenceDisposition::CORROBORATING ||
+             // The candidate that fell short is the reason for the answer as well.
+             (citation.disposition == EvidenceDisposition::BELOW_THRESHOLD &&
+              citation.state == EvidenceState::EVIDENCE_CURRENT);
     };
     std::vector<EvidenceCitation> kept;
     std::vector<EvidenceCitation> dropped;

@@ -18,6 +18,7 @@ Registry& Registry::instance() {
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string only;
   bool list_only = false;
   bool verbose = false;
   for (int i = 1; i < argc; ++i) {
@@ -28,6 +29,8 @@ int run_all(int argc, char** argv) {
       verbose = true;
     } else if (argument.rfind("--filter=", 0) == 0) {
       filter = argument.substr(9);
+    } else if (argument == "--case" && i + 1 < argc) {
+      only = argv[++i];
     } else {
       std::cout << "unknown argument: " << argument << "\n";
       return 64;
@@ -46,6 +49,7 @@ int run_all(int argc, char** argv) {
   std::size_t failed_cases = 0;
   for (const Registry::Case& test_case : cases) {
     if (!filter.empty() && test_case.name.find(filter) == std::string::npos) continue;
+    if (!only.empty() && test_case.name != only) continue;
     Registry::instance().clear_failures();
     ++executed;
     // A line per case on stderr, unbuffered and flushed.
@@ -76,6 +80,10 @@ int run_all(int argc, char** argv) {
     }
   }
 
+  if (!only.empty() && executed == 0) {
+    std::cout << "no case is named " << only << "\n";
+    return 2;
+  }
   std::cout << (failed_cases == 0 ? "PASS" : "FAIL") << ": " << (executed - failed_cases) << "/"
             << executed << " cases passed";
   if (!filter.empty()) std::cout << " (filter=" << filter << ")";

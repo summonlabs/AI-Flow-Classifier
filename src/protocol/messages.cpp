@@ -67,6 +67,32 @@ namespace {
 
 [[nodiscard]] Status finish(BufferReader& reader) { return reader.finish(); }
 
+// Control characters are refused rather than escaped, so a peer cannot inject a line
+// break that makes an explanation read as two records.
+[[nodiscard]] Status check_reason(std::string_view what, std::string_view reason) {
+  for (char ch : reason) {
+    const auto byte = static_cast<unsigned char>(ch);
+    if (byte < 0x20U || byte == 0x7FU) {
+      return Status::failure(ErrorCode::MALFORMED_RECORD,
+                             std::string(what) + " reason contains a control character");
+    }
+  }
+  return Status::success();
+}
+
+// Reads the count of a nested collection and refuses one that the remaining bytes cannot hold,
+// before the caller reserves memory for it.
+[[nodiscard]] Result<std::uint32_t> get_entry_count(BufferReader& reader, std::uint32_t max_count,
+                                                    std::size_t minimum_entry_bytes) {
+  Result<std::uint32_t> count = reader.get_count(max_count);
+  if (!count) return count.status();
+  if (static_cast<std::size_t>(count.value()) > reader.remaining() / minimum_entry_bytes) {
+    return Status::failure(ErrorCode::MALFORMED_RECORD,
+                           "message declares more entries than the payload can hold");
+  }
+  return count.value();
+}
+
 }  // namespace
 
 // --- HELLO -----------------------------------------------------------------
@@ -454,15 +480,8 @@ Result<PublishEvidenceRequest> decode_publish_evidence(const ByteBuffer& payload
   request.payload.metadata.binding = binding.value();
   Result<std::string> reason = reader.get_string();
   if (!reason) return reason.status();
-  // Control characters are refused rather than escaped, so a peer cannot inject a line
-  // break that makes an explanation read as two records.
-  for (char ch : reason.value()) {
-    const auto byte = static_cast<unsigned char>(ch);
-    if (byte < 0x20U || byte == 0x7FU) {
-      return Status::failure(ErrorCode::MALFORMED_RECORD,
-                             "evidence reason contains a control character");
-    }
-  }
+  const Status printable = check_reason("evidence", reason.value());
+  if (!printable) return printable;
   request.payload.metadata.reason = reason.value();
   Status done = finish(reader);
   if (!done) return done;
@@ -520,7 +539,7 @@ Result<PublishEvidenceResponse> decode_publish_evidence_response(const ByteBuffe
   Result<bool> fenced = reader.get_bool();
   if (!fenced) return fenced.status();
   response.fenced_flow_generation = fenced.value();
-  Result<std::uint32_t> note_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> note_count = get_entry_count(reader, limits.max_collection_count, 4);
   if (!note_count) return note_count.status();
   response.notes.reserve(note_count.value());
   for (std::uint32_t i = 0; i < note_count.value(); ++i) {
@@ -549,8 +568,12 @@ Result<WithdrawEvidenceRequest> decode_withdraw_evidence(const ByteBuffer& paylo
   Result<EvidenceId> evidence = decode_evidence(reader);
   if (!evidence) return evidence.status();
   request.evidence = evidence.value();
-  Result<std::string> reason = reader.get_long_string(limits.max_blob_bytes);
+  // The same bound and the same rule as every other reason: it is stored with the record and
+  // repeated in every later explanation.
+  Result<std::string> reason = reader.get_string();
   if (!reason) return reason.status();
+  const Status printable = check_reason("withdrawal", reason.value());
+  if (!printable) return printable;
   request.reason = reason.value();
   Status done = finish(reader);
   if (!done) return done;
@@ -579,6 +602,8 @@ Result<RevokeGenerationRequest> decode_revoke_generation(const ByteBuffer& paylo
   request.generation = FlowGeneration{generation.value()};
   Result<std::string> reason = reader.get_string();
   if (!reason) return reason.status();
+  const Status printable = check_reason("revocation", reason.value());
+  if (!printable) return printable;
   request.reason = reason.value();
   Status done = finish(reader);
   if (!done) return done;
@@ -668,7 +693,7 @@ Result<ClassifyResponse> decode_classify_response(const ByteBuffer& payload,
                                                   const CodecLimits& limits) {
   BufferReader reader(payload, limits.max_string_bytes);
   ClassifyResponse response;
-  Result<std::uint32_t> count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> count = get_entry_count(reader, limits.max_collection_count, 157);
   if (!count) return count.status();
   response.classifications.reserve(count.value());
   for (std::uint32_t i = 0; i < count.value(); ++i) {
@@ -676,7 +701,7 @@ Result<ClassifyResponse> decode_classify_response(const ByteBuffer& payload,
     if (!classification) return classification.status();
     response.classifications.push_back(std::move(classification).value());
   }
-  Result<std::uint32_t> code_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> code_count = get_entry_count(reader, limits.max_collection_count, 4);
   if (!code_count) return code_count.status();
   response.per_key_codes.reserve(code_count.value());
   for (std::uint32_t i = 0; i < code_count.value(); ++i) {
@@ -684,7 +709,7 @@ Result<ClassifyResponse> decode_classify_response(const ByteBuffer& payload,
     if (!code) return code.status();
     response.per_key_codes.push_back(static_cast<ErrorCode>(code.value()));
   }
-  Result<std::uint32_t> message_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> message_count = get_entry_count(reader, limits.max_collection_count, 4);
   if (!message_count) return message_count.status();
   response.per_key_messages.reserve(message_count.value());
   for (std::uint32_t i = 0; i < message_count.value(); ++i) {
@@ -692,7 +717,7 @@ Result<ClassifyResponse> decode_classify_response(const ByteBuffer& payload,
     if (!message) return message.status();
     response.per_key_messages.push_back(message.value());
   }
-  Result<std::uint32_t> explanation_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> explanation_count = get_entry_count(reader, limits.max_collection_count, 4);
   if (!explanation_count) return explanation_count.status();
   response.explanations.reserve(explanation_count.value());
   for (std::uint32_t i = 0; i < explanation_count.value(); ++i) {

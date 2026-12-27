@@ -4,14 +4,23 @@
 
 #include "cli.hpp"
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include "ai_flow_classifier/ai_flow_classifier.hpp"
 
@@ -26,51 +35,15 @@ namespace {
       return static_cast<int>(ExitCode::kIntegrityError);
     case ErrorClass::LIFECYCLE:
       return static_cast<int>(ExitCode::kNotRunning);
-    default:
-      return static_cast<int>(ExitCode::kRuntimeError);
+    case ErrorClass::NONE:
+    case ErrorClass::PERMANENT:
+    case ErrorClass::RETRYABLE:
+    case ErrorClass::RESOURCE:
+    case ErrorClass::DENIAL:
+    case ErrorClass::INTERNAL:
+      break;
   }
-}
-
-[[nodiscard]] int exit_code_for(ErrorCode code) {
-  Status status;
-  status.code = code;
-  return exit_code_for(status);
-}
-
-[[nodiscard]] std::string quote_json(std::string_view value) {
-  std::string out;
-  out.reserve(value.size() + 2);
-  for (char ch : value) {
-    switch (ch) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default: {
-        const auto byte = static_cast<unsigned char>(ch);
-        if (byte < 0x20U) {
-          char buffer[8] = {};
-          std::snprintf(buffer, sizeof(buffer), "\\u%04x", static_cast<unsigned>(byte));
-          out += buffer;
-        } else {
-          out.push_back(ch);
-        }
-      }
-    }
-  }
-  out.push_back('"');
-  return out;
+  return static_cast<int>(ExitCode::kRuntimeError);
 }
 
 // --- minimal JSON input ----------------------------------------------------
@@ -84,13 +57,15 @@ class JsonReader {
 
   enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
 
+  struct Member;
   struct Value {
     Kind kind = Kind::kNull;
     bool boolean = false;
-    double number = 0;
+    bool whole = false;
+    std::uint64_t integer = 0;
     std::string text;
     std::vector<Value> array;
-    std::vector<std::pair<std::string, Value>> object;
+    std::vector<Member> object;
 
     [[nodiscard]] const Value* find(std::string_view key) const {
       for (const auto& entry : object) {
@@ -100,10 +75,13 @@ class JsonReader {
     }
     [[nodiscard]] bool is_null() const noexcept { return kind == Kind::kNull; }
     [[nodiscard]] std::string as_string() const { return text; }
-    [[nodiscard]] std::uint64_t as_u64() const {
-      return number < 0 ? 0 : static_cast<std::uint64_t>(number);
-    }
+    // The value of a number that whole says is one; check_fields() refuses every other.
+    [[nodiscard]] std::uint64_t as_u64() const { return integer; }
     [[nodiscard]] bool as_bool() const { return boolean; }
+  };
+  struct Member {
+    std::string first;
+    Value second;
   };
 
   [[nodiscard]] Result<Value> parse() {
@@ -184,12 +162,24 @@ class JsonReader {
     }
     if (!digits) return fail("number has no digits");
     out.kind = Kind::kNumber;
-    out.number = std::strtod(std::string(text_.substr(start, position_ - start)).c_str(), nullptr);
+    // Every number these files hold is a count, a code or a generation, so it is kept as the exact
+    // integer it was written as.  A notation such as 6e4 is accepted as long as it is exact.
+    const std::string_view digits_text = text_.substr(start, position_ - start);
+    const char* const end = digits_text.data() + digits_text.size();
+    const auto exact = std::from_chars(digits_text.data(), end, out.integer);
+    out.whole = exact.ec == std::errc{} && exact.ptr == end;
+    if (!out.whole && digits_text.find_first_of(".eE") != std::string_view::npos) {
+      const double number = std::strtod(std::string(digits_text).c_str(), nullptr);
+      if (number >= 0 && number <= 9007199254740992.0) {
+        out.integer = static_cast<std::uint64_t>(number);
+        out.whole = static_cast<double>(out.integer) == number;
+      }
+    }
     return Status::success();
   }
 
   [[nodiscard]] Status parse_string(std::string& out) {
-    if (text_[position_] != '"') return fail("expected a string");
+    if (position_ >= text_.size() || text_[position_] != '"') return fail("expected a string");
     ++position_;
     out.clear();
     while (position_ < text_.size()) {
@@ -280,8 +270,7 @@ class JsonReader {
       if (!status) return status;
       for (const auto& entry : out.object) {
         if (entry.first == key) {
-          return Status::failure(ErrorCode::DUPLICATE_IDENTITY,
-                                 "duplicate key '" + key + "' in an input object");
+          return fail("duplicate key '" + key + "' in an input object");
         }
       }
       skip_space();
@@ -290,7 +279,7 @@ class JsonReader {
       Value value;
       status = parse_value(value, depth + 1);
       if (!status) return status;
-      out.object.emplace_back(std::move(key), std::move(value));
+      out.object.push_back(Member{std::move(key), std::move(value)});
       skip_space();
       if (position_ >= text_.size()) return fail("unterminated object");
       if (text_[position_] == ',') {
@@ -309,17 +298,39 @@ class JsonReader {
   std::size_t position_ = 0;
 };
 
+// What a field of an input file must look like.  A field of another type, or a number that is
+// negative, broken or above the maximum, is an error: read as zero, as false or cut to the size of
+// its field it would be a different policy or a different port than the one that was written down.
+struct Field {
+  std::string_view name;
+  JsonReader::Kind kind = JsonReader::Kind::kString;
+  std::uint64_t maximum = UINT64_MAX;
+};
+
+[[nodiscard]] Status check_fields(const JsonReader::Value& object,
+                                  std::initializer_list<Field> fields) {
+  for (const Field& field : fields) {
+    const JsonReader::Value* value = object.find(field.name);
+    if (value == nullptr) continue;
+    if (value->kind != field.kind) {
+      return Status::failure(ErrorCode::MALFORMED_INPUT,
+                             "field '" + std::string(field.name) + "' has the wrong type");
+    }
+    if (field.kind == JsonReader::Kind::kNumber &&
+        (!value->whole || value->integer > field.maximum)) {
+      return Status::failure(ErrorCode::MALFORMED_INPUT,
+                             "field '" + std::string(field.name) +
+                                 "' must be a whole number from 0 to " +
+                                 std::to_string(field.maximum));
+    }
+  }
+  return Status::success();
+}
+
 // --- rendering -------------------------------------------------------------
 
 void print_error(const Status& status) {
   std::cerr << "error: " << render_status(status) << "\n";
-}
-
-void print_error(ErrorCode code, const std::string& message) {
-  Status status;
-  status.code = code;
-  status.message = message;
-  print_error(status);
 }
 
 void print_classification(const ClassificationResult& result, bool json) {
@@ -346,7 +357,20 @@ void print_classification(const ClassificationResult& result, bool json) {
 // --- commands --------------------------------------------------------------
 
 [[nodiscard]] Status read_file(std::string_view path, std::string& out) {
+#if defined(_WIN32)
+  // Arguments are UTF-8, as every path of the library is; a narrow path would be read in the system
+  // code page here.
+  std::wstring wide(path.size(), L'\0');
+  const int length =
+      path.empty() ? 0
+                   : ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                           static_cast<int>(path.size()), wide.data(),
+                                           static_cast<int>(wide.size()));
+  wide.resize(length > 0 ? static_cast<std::size_t>(length) : 0U);
+  std::ifstream stream(std::filesystem::path(wide), std::ios::binary);
+#else
   std::ifstream stream(std::string(path), std::ios::binary);
+#endif
   if (!stream) {
     return Status::failure(ErrorCode::NOT_FOUND, "cannot open " + std::string(path));
   }
@@ -366,6 +390,14 @@ void print_classification(const ClassificationResult& result, bool json) {
   if (root.kind != JsonReader::Kind::kObject) {
     return Status::failure(ErrorCode::MALFORMED_INPUT, "a policy file must contain a JSON object");
   }
+  status = check_fields(root, {{"generation", JsonReader::Kind::kNumber},
+                               {"allow_heuristic_evidence", JsonReader::Kind::kBool},
+                               {"default_freshness_window", JsonReader::Kind::kNumber},
+                               {"contradiction_penalty", JsonReader::Kind::kNumber, UINT32_MAX},
+                               {"minimum_publishable_confidence", JsonReader::Kind::kNumber, UINT32_MAX},
+                               {"max_evidence_considered", JsonReader::Kind::kNumber, UINT32_MAX}});
+  if (!status) return status;
+
   ClassifierPolicy policy = ClassifierPolicy::initial();
   if (const JsonReader::Value* generation = root.find("generation")) {
     policy.generation = ClassifierPolicyGeneration{generation->as_u64()};
@@ -394,6 +426,11 @@ void print_classification(const ClassificationResult& result, bool json) {
         return Status::failure(ErrorCode::MALFORMED_INPUT,
                                "each heuristic adapter must be a JSON object");
       }
+      status = check_fields(element, {{"name", JsonReader::Kind::kString},
+                                      {"enabled", JsonReader::Kind::kBool},
+                                      {"max_basis_points", JsonReader::Kind::kNumber, UINT32_MAX},
+                                      {"priority", JsonReader::Kind::kNumber, UINT32_MAX}});
+      if (!status) return status;
       HeuristicAdapterPolicy adapter;
       const JsonReader::Value* name = element.find("name");
       if (name == nullptr) {
@@ -420,6 +457,12 @@ void print_classification(const ClassificationResult& result, bool json) {
       if (element.kind != JsonReader::Kind::kObject) {
         return Status::failure(ErrorCode::MALFORMED_INPUT, "each port hint must be a JSON object");
       }
+      status = check_fields(element, {{"transport", JsonReader::Kind::kString},
+                                      {"port", JsonReader::Kind::kNumber, UINT16_MAX},
+                                      {"semantic_class", JsonReader::Kind::kString},
+                                      {"basis_points", JsonReader::Kind::kNumber, UINT32_MAX},
+                                      {"adapter", JsonReader::Kind::kString}});
+      if (!status) return status;
       PortHint hint;
       const JsonReader::Value* transport = element.find("transport");
       const JsonReader::Value* port = element.find("port");
@@ -542,27 +585,6 @@ struct ScenarioContext {
   std::vector<std::string> output;
 };
 
-[[nodiscard]] Result<SessionEnvelope> ensure_session(ScenarioContext& context,
-                                                     const std::string& publisher,
-                                                     std::uint64_t boot,
-                                                     const std::string& session,
-                                                     const std::string& source,
-                                                     const std::string& description) {
-  const auto existing = context.sessions.find(publisher);
-  if (existing != context.sessions.end()) return existing->second;
-  Result<std::string> publisher_id = canonicalize_identity(publisher);
-  if (!publisher_id) return publisher_id.status();
-  Result<EvidenceSource> parsed_source = parse_evidence_source(source);
-  if (!parsed_source) return parsed_source.status();
-  Result<PublisherRegistration> registration = context.coordinator->classifier().register_publisher(
-      make_publisher_id(publisher_id.value()), PublisherBootId{boot}, parsed_source.value(),
-      SessionId(session), description);
-  if (!registration) return registration.status();
-  SessionEnvelope envelope = make_session_envelope(registration.value(), 0);
-  context.sessions.emplace(publisher, envelope);
-  return envelope;
-}
-
 [[nodiscard]] Result<int> run_scenario(const Options& options) {
   if (options.positional.empty()) {
     return Status::failure(ErrorCode::INVALID_ARGUMENT, "a scenario file is required");
@@ -576,6 +598,10 @@ struct ScenarioContext {
   if (root.kind != JsonReader::Kind::kObject) {
     return Status::failure(ErrorCode::MALFORMED_INPUT, "a scenario file must contain a JSON object");
   }
+
+  status = check_fields(root, {{"policy_path", JsonReader::Kind::kString},
+                               {"state_path", JsonReader::Kind::kString}});
+  if (!status) return status;
 
   CoordinatorOptions coordinator_options;
   coordinator_options.policy = ClassifierPolicy::initial();
@@ -625,6 +651,20 @@ struct ScenarioContext {
     if (action == nullptr) {
       return Status::failure(ErrorCode::MALFORMED_INPUT, "each step needs an action");
     }
+    status = check_fields(step, {{"action", JsonReader::Kind::kString},
+                                 {"publisher", JsonReader::Kind::kString},
+                                 {"boot", JsonReader::Kind::kNumber},
+                                 {"session", JsonReader::Kind::kString},
+                                 {"source", JsonReader::Kind::kString},
+                                 {"flow_key", JsonReader::Kind::kString},
+                                 {"generation", JsonReader::Kind::kNumber},
+                                 {"semantic_class", JsonReader::Kind::kString},
+                                 {"evidence_generation", JsonReader::Kind::kNumber},
+                                 {"topic", JsonReader::Kind::kString},
+                                 {"freshness_window", JsonReader::Kind::kNumber},
+                                 {"flow_id", JsonReader::Kind::kString},
+                                 {"reason", JsonReader::Kind::kString}});
+    if (!status) return status;
     const std::string name = action->as_string();
     ScenarioContext* ctx = nullptr;
     (void)ctx;
@@ -885,7 +925,9 @@ library.
 )";
 }
 
-int run(const std::vector<std::string>& arguments) {
+namespace {
+
+[[nodiscard]] int run_command(const std::vector<std::string>& arguments) {
   if (arguments.empty()) {
     std::cerr << usage();
     return static_cast<int>(ExitCode::kUsageError);
@@ -930,6 +972,14 @@ int run(const std::vector<std::string>& arguments) {
     return static_cast<int>(ExitCode::kUsageError);
   }
   options.command = positional.front();
+
+  // A word that no command reads is a usage error, not something to drop: the caller asked for more
+  // than would be done.
+  const bool takes_file = options.command == "policy-check" || options.command == "scenario";
+  if (positional.size() > (takes_file ? 2U : 1U)) {
+    std::cerr << "unexpected argument: " << positional[takes_file ? 2U : 1U] << "\n";
+    return static_cast<int>(ExitCode::kUsageError);
+  }
 
   if (options.command == "version") {
     std::cout << product_version_string() << "\n";
@@ -1002,6 +1052,10 @@ int run(const std::vector<std::string>& arguments) {
     return static_cast<int>(ExitCode::kOk);
   }
   if (options.command == "scenario") {
+    if (positional.size() < 2) {
+      std::cerr << "scenario needs a scenario file\n";
+      return static_cast<int>(ExitCode::kUsageError);
+    }
     std::vector<std::string> scenario_positional(positional.begin() + 1, positional.end());
     Options scenario_options = options;
     scenario_options.positional = std::move(scenario_positional);
@@ -1015,6 +1069,22 @@ int run(const std::vector<std::string>& arguments) {
 
   std::cerr << "unknown command: " << options.command << "\n\n" << usage();
   return static_cast<int>(ExitCode::kUsageError);
+}
+
+}  // namespace
+
+int run(const std::vector<std::string>& arguments) {
+  const int code = run_command(arguments);
+  // An answer that nobody could receive is not a success.  The stream alone does not say so: with
+  // some libraries it stays good although the write behind it failed.
+  std::cout.flush();
+  const bool written = std::cout.good() && std::fflush(stdout) == 0 && std::ferror(stdout) == 0;
+  if (!written && (code == static_cast<int>(ExitCode::kOk) ||
+                   code == static_cast<int>(ExitCode::kUnknownClass))) {
+    std::cerr << "error: the output could not be written\n";
+    return static_cast<int>(ExitCode::kRuntimeError);
+  }
+  return code;
 }
 
 }  // namespace aifc::cli

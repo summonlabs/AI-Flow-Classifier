@@ -18,7 +18,7 @@ Result<PublisherRegistration> PublisherRegistry::bind_session(
     const PublisherId& id, PublisherBootId boot, CoordinatorEpoch epoch,
     CoordinatorBootId coordinator_boot, EvidenceSource max_source, const SessionId& session,
     Tick tick, std::string description) {
-  if (!id.empty() && id.value().empty()) {
+  if (id.empty()) {
     return Status::failure(ErrorCode::MALFORMED_INPUT, "publisher identity is empty");
   }
   if (!boot.valid()) {
@@ -129,11 +129,17 @@ Result<PublisherRegistration> PublisherRegistry::bind_session(
     registration.state = PublisherState::LIVE;
     registration.last_seen_tick = tick;
     registration.sessions_opened += 1;
+    if (source_rank(max_source) > source_rank(registration.max_source)) {
+      registration.max_source = max_source;
+    }
     stats_.sessions_opened += 1;
   }
 
   stats_.publishers = publishers_.size();
-  return entry->second;
+  // The incarnation keeps the highest ceiling it was admitted at, this session has its own.
+  PublisherRegistration bound = entry->second;
+  bound.max_source = max_source;
+  return bound;
 }
 
 Status PublisherRegistry::end_session(const PublisherId& id, PublisherBootId boot, Tick tick) {
@@ -207,6 +213,11 @@ Status PublisherRegistry::touch(const PublisherId& id, PublisherBootId boot, Tic
                            "touch presented boot " + boot.to_string() + " but the session is at " +
                                entry->second.boot.to_string());
   }
+  if (entry->second.live_sessions.empty()) {
+    // Contact without a session is no contact with this incarnation: only a registration in the
+    // current epoch makes it live.
+    return Status::success();
+  }
   entry->second.last_seen_tick = tick;
   if (entry->second.state == PublisherState::IDLE) {
     // Returning from IDLE to LIVE is not a resurrection of authority: the session
@@ -233,6 +244,7 @@ Status PublisherRegistry::require_revalidation(const PublisherId& id) {
   }
   entry->second.state = PublisherState::IDLE;
   entry->second.session = SessionId{};
+  entry->second.live_sessions.clear();
   return Status::success();
 }
 
@@ -349,6 +361,7 @@ void PublisherRegistry::clear_sessions() {
   for (auto& entry : publishers_) {
     entry.second.state = PublisherState::IDLE;
     entry.second.session = SessionId{};
+    entry.second.live_sessions.clear();
     entry.second.last_seen_tick = kTickNone;
   }
   stats_.live = 0;

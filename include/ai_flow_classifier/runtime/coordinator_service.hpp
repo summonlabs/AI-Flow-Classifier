@@ -103,6 +103,9 @@ class CoordinatorService {
   TcpListener listener_;
   std::uint16_t port_ = 0;
 
+  // Held by start() and stop() from beginning to end, so two of them never join the same threads or
+  // take a half-started service apart.  It is always taken before mutex_.
+  std::mutex lifecycle_mutex_;
   mutable std::mutex mutex_;
   std::condition_variable queue_cv_;
   std::condition_variable drained_cv_;

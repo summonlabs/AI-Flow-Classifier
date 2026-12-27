@@ -67,11 +67,6 @@ class WireClient {
   return hello;
 }
 
-[[nodiscard]] aifc::ByteBuffer encode_payload(const aifc::Status& status) {
-  (void)status;
-  return aifc::ByteBuffer{};
-}
-
 // Drives a complete handshake and publisher registration against a running service.
 struct Handshake {
   aifc::SessionId session;

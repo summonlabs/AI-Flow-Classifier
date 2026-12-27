@@ -152,6 +152,10 @@ class Coordinator {
   Result<CoordinatorResponse> handle_stats(std::string_view key, CoordinatorSession& session,
                                            const Frame& frame);
 
+  // The durability point of a mutation: with persist_on_mutation nothing is acknowledged before it.
+  Result<CoordinatorResponse> acknowledge(CoordinatorResponse response);
+  void bump(std::uint64_t CoordinatorStats::*counter);
+
   // Requires that the session has completed its publisher registration and that the frame's
   // declared epoch matches.  Returns the envelope the classifier must be given.
   Result<SessionEnvelope> require_registered(std::string_view key, CoordinatorSession& session,
@@ -170,6 +174,9 @@ class Coordinator {
   // read the counters through the classifier's internal synchronisation.
   mutable Classifier classifier_;
   mutable std::mutex mutex_;
+  // Held from taking an image until it is on disk.  Without it an older image can replace a newer
+  // one, and an acknowledged mutation is gone.
+  std::mutex persist_mutex_;
   std::unordered_map<std::string, bool> sessions_;
   std::atomic<bool> running_{false};
   CoordinatorStats stats_{};

@@ -49,6 +49,14 @@ class WorkloadRegistry {
         max_contracts_(max_contracts),
         max_pending_contracts_(max_pending_contracts) {}
 
+  // Adopts the bounds of a new policy.  What is registered already stays registered.
+  void set_limits(std::uint32_t max_workloads, std::uint32_t max_contracts,
+                  std::uint32_t max_pending_contracts) noexcept {
+    max_workloads_ = max_workloads;
+    max_contracts_ = max_contracts;
+    max_pending_contracts_ = max_pending_contracts;
+  }
+
   // Declares or advances a workload.  A strictly larger generation retires every
   // contract bound to a lower generation and returns them so the caller can report
   // exactly which derived classifications were invalidated.

@@ -470,7 +470,7 @@ include/ai_flow_classifier/   public headers, grouped by layer
 src/                          the implementation, mirroring the header layout
 tools/                        the ai-flow-classifier CLI
 examples/                     four runnable examples of real supported paths
-tests/                        the nine proof surfaces plus the downstream consumer
+tests/                        the ten proof surfaces plus the downstream consumer
 docs/                         design, proof surfaces, and the release procedure
 ```
 

@@ -68,7 +68,7 @@ Result<ContractState> parse_contract_state(std::string_view text) {
 }
 
 Digest256 compute_contract_digest(const WorkloadContract& contract) {
-  BufferWriter writer(kMaxBlobBytes);
+  BufferWriter writer(kDigestInputBytes);
   Status status = writer.put_u8(1U);  // digest schema version
   if (status) status = writer.put_string(contract.id.value());
   if (status) status = writer.put_string(contract.workload.value());

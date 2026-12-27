@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace aifc {
@@ -16,11 +18,23 @@ namespace {
 // not a request timeout: it exists so a worker notices a stop request promptly.
 constexpr std::chrono::milliseconds kQueueSlice{50};
 
+// How long, and for how many connections at most, a refused socket stays open after it was told why.
+// Closing it at once would reset the connection when the peer's greeting is still unread, and the
+// reason would be lost with it.
+constexpr std::chrono::milliseconds kRefusalLinger{500};
+constexpr std::size_t kMaxLingeringRefusals = 32;
+constexpr std::uint32_t kRefusalPayloadBytes = 1024;
+
+struct RefusedConnection {
+  Channel channel;
+  std::chrono::steady_clock::time_point close_at;
+};
+
 }  // namespace
 
 CoordinatorService::CoordinatorService(CoordinatorServiceOptions options)
-    : logger_(options.coordinator.logger),
-      options_(options),
+    : options_(options),
+      logger_(options.coordinator.logger),
       coordinator_(options_.coordinator) {
   logger_.set_component("service");
   options_ = std::move(options);
@@ -43,6 +57,7 @@ Status CoordinatorService::start(CoordinatorBootId boot) {
     }
     stopping_.store(true, std::memory_order_release);
   }
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
 
   Status status = SocketSubsystem::acquire();
   if (!status) {
@@ -51,22 +66,18 @@ Status CoordinatorService::start(CoordinatorBootId boot) {
     return status;
   }
 
-  status = coordinator_.start(boot);
+  // The port comes first.  When another service already owns it, this one must not have read, cleaned
+  // up or advanced the state that the other one is serving.  Nobody is accepted before the
+  // coordinator runs: early connections wait in the backlog.
+  Result<TcpListener> listener =
+      TcpListener::listen_loopback(options_.port, std::max<std::uint32_t>(options_.backlog, 1U));
+  status = listener ? coordinator_.start(boot) : listener.status();
   if (!status) {
+    if (listener) listener.value().close();
     SocketSubsystem::release();
     std::lock_guard<std::mutex> guard(mutex_);
     stopping_.store(false, std::memory_order_release);
     return status;
-  }
-
-  Result<TcpListener> listener =
-      TcpListener::listen_loopback(options_.port, std::max<std::uint32_t>(options_.backlog, 1U));
-  if (!listener) {
-    (void)coordinator_.stop();
-    SocketSubsystem::release();
-    std::lock_guard<std::mutex> guard(mutex_);
-    stopping_.store(false, std::memory_order_release);
-    return listener.status();
   }
 
   {
@@ -96,7 +107,12 @@ Status CoordinatorService::start(CoordinatorBootId boot) {
 }
 
 void CoordinatorService::accept_loop() {
+  std::deque<RefusedConnection> refused;
   while (!stopping_.load(std::memory_order_acquire)) {
+    while (!refused.empty() && (refused.size() > kMaxLingeringRefusals ||
+                                std::chrono::steady_clock::now() >= refused.front().close_at)) {
+      refused.pop_front();
+    }
     // The listener is closed by stop(), which makes this call return a socket error
     // instead of blocking for a full slice.  The slice is the fallback.
     Result<Socket> accepted = listener_.accept(options_.accept_slice);
@@ -108,6 +124,10 @@ void CoordinatorService::accept_loop() {
     }
     if (!accepted.value().valid()) continue;
 
+    // The policy that is in force, which is the persisted one after a restart, within the hard
+    // bounds that a configuration can only reduce.
+    const ResourceLimits limits = coordinator_.classifier().policy().limits.effective();
+    bool admitted = false;
     std::string key;
     {
       std::lock_guard<std::mutex> guard(mutex_);
@@ -123,22 +143,34 @@ void CoordinatorService::accept_loop() {
         continue;
       }
       key = "conn-" + std::to_string(next_connection_id_++);
-      if (active_.size() >= static_cast<std::size_t>(options_.coordinator.policy.limits.max_sessions) ||
-          queue_.size() >= static_cast<std::size_t>(options_.coordinator.policy.limits.max_queue_depth)) {
+      admitted = active_.size() < static_cast<std::size_t>(limits.max_sessions) &&
+                 queue_.size() < static_cast<std::size_t>(limits.max_queue_depth);
+      if (!admitted) {
         // The bounds are enforced here, before anything is queued, so a flood of
         // connections cannot grow the queue without limit.
         stats_.rejected += 1;
         stats_.queue_rejections += 1;
-        accepted.value().close();
-        continue;
+      } else {
+        auto channel =
+            std::make_shared<Channel>(std::move(accepted.value()), limits.max_frame_payload);
+        active_.emplace(key, channel);
+        queue_.push_back(Connection{channel, key});
+        stats_.accepted += 1;
+        stats_.queue_high_water = std::max<std::uint64_t>(stats_.queue_high_water, queue_.size());
+        stats_.active_connections = active_.size();
       }
-      auto channel = std::make_shared<Channel>(
-          std::move(accepted.value()), options_.coordinator.policy.limits.max_frame_payload);
-      active_.emplace(key, channel);
-      queue_.push_back(Connection{channel, key});
-      stats_.accepted += 1;
-      stats_.queue_high_water = std::max<std::uint64_t>(stats_.queue_high_water, queue_.size());
-      stats_.active_connections = active_.size();
+    }
+    if (!admitted) {
+      // Every refusal crosses the wire as a code and a message, this one too.
+      Channel channel(std::move(accepted.value()), kRefusalPayloadBytes);
+      const CoordinatorResponse refusal = make_error_response(
+          ErrorCode::SESSION_LIMIT, "the coordinator serves no further session at the moment");
+      (void)channel.send(refusal.kind, refusal.payload, coordinator_.epoch().value,
+                         coordinator_.boot().value);
+      (void)channel.shutdown_send();
+      refused.push_back(RefusedConnection{std::move(channel),
+                                          std::chrono::steady_clock::now() + kRefusalLinger});
+      continue;
     }
     queue_cv_.notify_one();
   }
@@ -168,7 +200,7 @@ void CoordinatorService::worker_loop() {
 void CoordinatorService::serve_connection(const std::shared_ptr<Channel>& channel,
                                           const std::string& key) {
   CoordinatorSession session;
-  const auto deadline = std::chrono::steady_clock::now() + options_.receive_timeout;
+  auto deadline = std::chrono::steady_clock::now() + options_.receive_timeout;
   while (!stopping_.load(std::memory_order_acquire)) {
     Result<Frame> frame = channel->receive(options_.accept_slice);
     if (!frame) {
@@ -176,7 +208,16 @@ void CoordinatorService::serve_connection(const std::shared_ptr<Channel>& channe
         // Either the peer closed the stream or no complete frame arrived within the
         // slice.  Distinguish by checking whether the socket is still there.
         if (!channel->valid()) break;
-        if (std::chrono::steady_clock::now() > deadline) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now > deadline) break;
+        if (channel->peer_closed()) {
+          // A client that registered nothing leaves nothing behind that has to outlive it.
+          if (!session.registered) break;
+          // The evidence of a publisher stays current until its window has passed.  An ended stream
+          // is always readable, so receive() no longer waits; this waits instead of spinning.
+          std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+              options_.accept_slice, deadline - now + std::chrono::milliseconds(1)));
+        }
         continue;
       }
       if (frame.code() == ErrorCode::INTEGRITY_FAILURE ||
@@ -203,8 +244,18 @@ void CoordinatorService::serve_connection(const std::shared_ptr<Channel>& channe
     }
     Status sent = channel->send(response.value().kind, response.value().payload,
                                 coordinator_.epoch().value, coordinator_.boot().value);
+    if (sent.code == ErrorCode::CAPACITY_EXCEEDED) {
+      // The answer is larger than a frame may be and nothing of it was written, so the peer is told
+      // that instead of losing its session without a reason.
+      const CoordinatorResponse error = make_error_response(sent.code, sent.message);
+      sent = channel->send(error.kind, error.payload, coordinator_.epoch().value,
+                           coordinator_.boot().value);
+    }
     if (!sent) break;
     if (response.value().close_after_send) break;
+    // The window bounds the silence between two frames, not the length of a session: a publisher
+    // that keeps in contact keeps its session.
+    deadline = std::chrono::steady_clock::now() + options_.receive_timeout;
   }
 
   coordinator_.close_session(key, session);
@@ -219,48 +270,42 @@ void CoordinatorService::serve_connection(const std::shared_ptr<Channel>& channe
 }
 
 void CoordinatorService::close_all_connections() {
-  std::vector<std::shared_ptr<Channel>> channels;
-  {
-    std::lock_guard<std::mutex> guard(mutex_);
-    channels.reserve(active_.size());
-    for (const auto& entry : active_) {
-      channels.push_back(entry.second);
-    }
-  }
-  // Sockets are closed with no lock held.  Closing a socket unblocks the reader that is
-  // waiting on it, which is the mechanism that makes shutdown prompt rather than
-  // dependent on a peer that has gone silent.
-  for (const std::shared_ptr<Channel>& channel : channels) {
-    channel->close();
+  // Interrupting a socket unblocks the thread that is waiting on it, which is the mechanism that
+  // makes shutdown prompt rather than dependent on a peer that has gone silent.  The worker that
+  // serves the connection closes it: a second close from here would hit whatever connection has
+  // received the same descriptor in between.  A worker takes its channel out of active_ under this
+  // lock before it closes it, so every channel found here is still open, and nothing below blocks.
+  std::lock_guard<std::mutex> guard(mutex_);
+  for (const auto& entry : active_) {
+    entry.second->interrupt();
   }
 }
 
 void CoordinatorService::join_threads() {
+  std::uint64_t joined = 0;
   if (acceptor_.joinable()) {
     acceptor_.join();
-    stats_.threads_joined += 1;
+    joined += 1;
   }
   for (std::thread& worker : workers_) {
     if (worker.joinable()) {
       worker.join();
-      stats_.threads_joined += 1;
+      joined += 1;
     }
   }
   workers_.clear();
+  std::lock_guard<std::mutex> guard(mutex_);
+  stats_.threads_joined += joined;
 }
 
 Status CoordinatorService::stop() {
-  bool expected_running = false;
+  // A second stop() waits here until the first one has finished, and then finds nothing to do.
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (!running_.load(std::memory_order_acquire) && !stopping_.load(std::memory_order_acquire)) {
-      return Status::success();
-    }
+    if (!running_.load(std::memory_order_acquire)) return Status::success();
     stopping_.store(true, std::memory_order_release);
-    expected_running = running_.exchange(false, std::memory_order_acq_rel);
-  }
-  if (!expected_running && workers_.empty() && !acceptor_.joinable()) {
-    return Status::success();
+    running_.store(false, std::memory_order_release);
   }
 
   // 1. Stop accepting new work.  Closing the listener makes the pending accept return.

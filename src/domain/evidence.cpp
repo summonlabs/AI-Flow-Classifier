@@ -131,7 +131,7 @@ Result<EvidenceState> parse_evidence_state(std::string_view text) {
 }
 
 Digest256 compute_evidence_digest(const EvidenceRecord& record) {
-  BufferWriter writer(kMaxBlobBytes);
+  BufferWriter writer(kDigestInputBytes);
   Status status = writer.put_u8(1U);  // digest schema version
   if (status) status = writer.put_string(record.id.value());
   if (status) status = writer.put_string(record.publisher.value());

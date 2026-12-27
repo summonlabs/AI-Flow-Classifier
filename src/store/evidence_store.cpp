@@ -55,22 +55,7 @@ Status EvidenceStore::insert(EvidenceRecord record) {
                                " flows");
   }
 
-  if (flow_index != by_flow_.end()) {
-    std::deque<std::string>& ids = flow_index->second;
-    while (!ids.empty() && ids.size() >= static_cast<std::size_t>(max_per_flow_)) {
-      // The per-flow bound is a ring too.  The evicted record stays in the store
-      // until the global ring reaches it; it is simply no longer reachable from its
-      // flow, which is what bounds classification cost.
-      ids.pop_front();
-      stats_.evicted_per_flow += 1;
-    }
-    ids.push_back(key);
-  } else {
-    std::deque<std::string> ids;
-    ids.push_back(key);
-    by_flow_.emplace(record.flow_id, std::move(ids));
-  }
-
+  index_flow(record.flow_id, record.id);
   by_id_.emplace(key, std::move(record));
   order_.push_back(key);
   stats_.accepted += 1;
@@ -211,6 +196,9 @@ Status EvidenceStore::restore_record(EvidenceRecord record) {
 }
 
 void EvidenceStore::index_flow(const FlowId& flow, const EvidenceId& id) {
+  // A zero bound means the flow index retains nothing.  The record is still stored and still
+  // reachable by identity.
+  if (max_per_flow_ == 0) return;
   auto entry = by_flow_.find(flow);
   if (entry == by_flow_.end()) {
     std::deque<std::string> ids;
@@ -225,12 +213,6 @@ void EvidenceStore::index_flow(const FlowId& flow, const EvidenceId& id) {
     // assertion failure in a checked standard library and undefined behaviour in a release one.
     ids.pop_front();
     stats_.evicted_per_flow += 1;
-  }
-  if (max_per_flow_ == 0) {
-    // A zero bound means the flow index retains nothing for this flow.  The record is still stored
-    // and still reachable by identity; it is simply not reachable from its flow, which is what a
-    // zero per-flow bound asks for.
-    return;
   }
   ids.push_back(id.value());
 }

@@ -59,10 +59,13 @@ Status Coordinator::start(CoordinatorBootId boot) {
     // A process that died mid-write leaves a temporary beside the state file.  A
     // temporary is never a valid snapshot -- atomic_replace only ever creates one for a
     // file it is about to replace -- so removing it cannot lose committed state.
+    // Only this file's: a neighbour in the same directory may be in the middle of a save.
     const std::string directory = path_directory(options_.state_path);
     Status created = create_directories(directory);
     if (!created) return created;
-    Result<std::uint32_t> removed = recover_orphan_temporaries(directory, "");
+    const std::size_t separator = options_.state_path.find_last_of("/\\");
+    Result<std::uint32_t> removed = recover_orphan_temporaries(
+        directory, separator == std::string::npos ? options_.state_path : options_.state_path.substr(separator + 1));
     if (removed && removed.value() != 0) {
       logger_.info("removed " + std::to_string(removed.value()) +
                    " orphaned snapshot temporaries left by an earlier process");
@@ -76,7 +79,7 @@ Status Coordinator::start(CoordinatorBootId boot) {
       // against the *new* epoch when the engine evaluates it.
       if (snapshot.value().policy.generation.valid()) {
         Result<ClassifierPolicyGeneration> policy_status =
-            classifier_.set_policy(snapshot.value().policy);
+            classifier_.restore_policy(snapshot.value().policy);
         if (!policy_status) {
           logger_.warn("persisted policy was refused; continuing with the configured policy: " +
                            policy_status.status().message,
@@ -113,6 +116,18 @@ Status Coordinator::start(CoordinatorBootId boot) {
   if (!epoch) return epoch.status();
   sessions_.clear();
   stats_.active_sessions = 0;
+  if (!options_.state_path.empty()) {
+    // The epoch is durable before anybody hears of it.  Otherwise a process that ends before its
+    // first mutation hands the same epoch to the next one.
+    const Result<StateSnapshot> image = snapshot();
+    if (!image) return image.status();
+    const Status durable = write_snapshot_file(options_.state_path, image.value(), options_.snapshot_limits);
+    if (!durable) {
+      stats_.snapshot_failures += 1;
+      return durable;
+    }
+    stats_.snapshots_written += 1;
+  }
   running_.store(true, std::memory_order_release);
   logger_.info("coordinator started at epoch " + epoch.value().to_string() + " boot " +
                boot.to_string());
@@ -129,6 +144,23 @@ Status Coordinator::stop() {
   stats_.active_sessions = 0;
   logger_.info("coordinator stopped");
   return Status::success();
+}
+
+void Coordinator::bump(std::uint64_t CoordinatorStats::*counter) {
+  std::lock_guard<std::mutex> guard(mutex_);
+  stats_.*counter += 1;
+}
+
+Result<CoordinatorResponse> Coordinator::acknowledge(CoordinatorResponse response) {
+  if (!options_.persist_on_mutation) return response;
+  // The acknowledgement is only given after the effect is durable, so a caller that receives
+  // success knows the mutation survives the process.
+  const Status committed = persist();
+  if (!committed) {
+    bump(&CoordinatorStats::messages_refused);
+    return make_error_response(committed.code, committed.message);
+  }
+  return response;
 }
 
 Status Coordinator::require_handshake(const CoordinatorSession& session, const Frame& frame) const {
@@ -180,7 +212,7 @@ Result<CoordinatorResponse> Coordinator::handle(std::string_view connection_key,
   if (!running_.load(std::memory_order_acquire)) {
     return make_error_response(ErrorCode::NOT_RUNNING, "the coordinator is not running");
   }
-  stats_.messages_handled += 1;
+  bump(&CoordinatorStats::messages_handled);
   switch (frame.header.kind) {
     case MessageKind::HELLO:
       return handle_hello(connection_key, session, frame);
@@ -222,13 +254,22 @@ Result<CoordinatorResponse> Coordinator::handle(std::string_view connection_key,
       if (!status) return status;
       return response;
     }
-    default:
-      stats_.protocol_failures += 1;
-      return make_error_response(ErrorCode::UNSUPPORTED_OPERATION,
-                                 "message kind " +
-                                     std::string(to_string(frame.header.kind)) +
-                                     " is not accepted by the coordinator");
+    case MessageKind::HELLO_ACK:
+    case MessageKind::CLASSIFY_RESULT:
+    case MessageKind::STATS_RESPONSE:
+    case MessageKind::ERROR_RESPONSE:
+    case MessageKind::DECLARE_WORKLOAD_RESULT:
+    case MessageKind::CONTRACT_RESULT:
+    case MessageKind::REGISTER_FLOW_RESULT:
+    case MessageKind::PUBLISH_EVIDENCE_RESULT:
+    case MessageKind::WITHDRAW_RESULT:
+      break;
   }
+  bump(&CoordinatorStats::protocol_failures);
+  return make_error_response(ErrorCode::UNSUPPORTED_OPERATION,
+                             "message kind " +
+                                 std::string(to_string(frame.header.kind)) +
+                                 " is not accepted by the coordinator");
 }
 
 Result<CoordinatorResponse> Coordinator::handle_hello(std::string_view key,
@@ -236,12 +277,12 @@ Result<CoordinatorResponse> Coordinator::handle_hello(std::string_view key,
                                                       const Frame& frame) {
   Result<HelloRequest> hello = decode_hello(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!hello) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(hello.code(), hello.message());
   }
   if (hello.value().protocol_version < kProtocolVersionMin ||
       hello.value().protocol_version_min > kProtocolVersion) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(
         ErrorCode::UNSUPPORTED_VERSION,
         "peer supports protocol versions " + std::to_string(hello.value().protocol_version_min) +
@@ -250,8 +291,17 @@ Result<CoordinatorResponse> Coordinator::handle_hello(std::string_view key,
             std::to_string(kProtocolVersion));
   }
 
+  const CoordinatorEpoch epoch = classifier_.epoch();
+  if (session.registered && !hello.value().publisher.empty() &&
+      hello.value().publisher != session.publisher) {
+    bump(&CoordinatorStats::messages_refused);
+    return make_error_response(ErrorCode::UNAUTHORIZED,
+                               "the session is registered as " + session.publisher.value() +
+                                   " and cannot become " + hello.value().publisher.value());
+  }
+
   HelloResponse response;
-  response.epoch = classifier_.epoch();
+  response.epoch = epoch;
   response.boot = classifier_.coordinator_boot();
   // The granted source ceiling is the operator's choice, not the peer's request.  A
   // peer that sets kHelloFlagRequestHeuristics is asking to be admitted as a heuristic
@@ -268,11 +318,14 @@ Result<CoordinatorResponse> Coordinator::handle_hello(std::string_view key,
   session.max_source = granted;
   session.handshaken = true;
   session.opened_tick = kTickNone;
-  if (!hello.value().publisher.empty()) {
-    session.publisher = hello.value().publisher;
+  if (!session.registered) {
+    // A repeated handshake keeps the registration and its session identity: the evidence and the end
+    // of the session are bound to it.
+    if (!hello.value().publisher.empty()) {
+      session.publisher = hello.value().publisher;
+    }
+    session.session = mint_session_id(key, session.publisher, PublisherBootId{1}, epoch.value);
   }
-  session.session = mint_session_id(key, session.publisher, PublisherBootId{1},
-                                    classifier_.epoch().value);
 
   std::lock_guard<std::mutex> guard(mutex_);
   sessions_[std::string(key)] = true;
@@ -291,30 +344,34 @@ Result<CoordinatorResponse> Coordinator::handle_register_publisher(std::string_v
   Result<RegisterPublisherRequest> request =
       decode_register_publisher(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
-  if (frame.header.epoch != classifier_.epoch().value) {
-    return make_error_response(ErrorCode::STALE_EPOCH,
-                               "frame declares coordinator epoch " +
-                                   std::to_string(frame.header.epoch) + " but the coordinator is at " +
-                                   classifier_.epoch().to_string());
+  const Status handshake = require_handshake(session, frame);
+  if (!handshake) {
+    bump(&CoordinatorStats::messages_refused);
+    return make_error_response(handshake.code, handshake.message);
   }
-  // Identity binding.  After the handshake the coordinator uses the identity the peer
-  // presented here, and it binds it to this connection.  A later message cannot change
-  // it, because later messages do not carry an identity at all.
-  session.publisher = request.value().publisher;
-  session.publisher_boot = request.value().boot;
-  session.session = mint_session_id(key, session.publisher, session.publisher_boot,
-                                    classifier_.epoch().value);
-
+  // Identity binding.  The identity presented here is bound to this connection.  A later message
+  // cannot change it: other messages carry none, and a second registration may only repeat it.
+  if (session.registered && request.value().publisher != session.publisher) {
+    bump(&CoordinatorStats::messages_refused);
+    return make_error_response(ErrorCode::UNAUTHORIZED,
+                               "the session is registered as " + session.publisher.value() +
+                                   " and cannot become " + request.value().publisher.value());
+  }
+  const SessionId bound = mint_session_id(key, request.value().publisher, request.value().boot,
+                                          classifier_.epoch().value);
   Result<PublisherRegistration> registration = classifier_.register_publisher(
-      session.publisher, session.publisher_boot, session.max_source, session.session,
+      request.value().publisher, request.value().boot, session.max_source, bound,
       request.value().description);
   if (!registration) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(registration.code(), registration.message());
   }
+  session.publisher = request.value().publisher;
+  session.publisher_boot = request.value().boot;
+  session.session = bound;
   session.registered = true;
 
   RegisterPublisherResponse response;
@@ -328,17 +385,7 @@ Result<CoordinatorResponse> Coordinator::handle_register_publisher(std::string_v
   out.kind = MessageKind::HELLO_ACK;
   Status status = encode_register_publisher_response(response, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_declare_workload(std::string_view key,
@@ -346,20 +393,20 @@ Result<CoordinatorResponse> Coordinator::handle_declare_workload(std::string_vie
                                                                  const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<DeclareWorkloadRequest> request =
       decode_declare_workload(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Result<WorkloadRecord> record = classifier_.declare_workload(
       request.value().workload, envelope.value().publisher, request.value().generation,
       request.value().description);
   if (!record) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(record.code(), record.message());
   }
   CoordinatorResponse out;
@@ -370,17 +417,7 @@ Result<CoordinatorResponse> Coordinator::handle_declare_workload(std::string_vie
                   std::string(to_string(record.value().state));
   Status status = encode_stats_response(body, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_propose_contract(std::string_view key,
@@ -388,13 +425,13 @@ Result<CoordinatorResponse> Coordinator::handle_propose_contract(std::string_vie
                                                                  const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<ProposeContractRequest> request =
       decode_propose_contract(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   // The owner is overwritten with the authenticated publisher.  A peer cannot propose a
@@ -405,7 +442,7 @@ Result<CoordinatorResponse> Coordinator::handle_propose_contract(std::string_vie
   contract.derived_source = EvidenceSource::CONTRACT_DERIVED;
   Result<WorkloadContract> stored = classifier_.propose_contract(std::move(contract));
   if (!stored) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(stored.code(), stored.message());
   }
   ContractResponse response;
@@ -414,17 +451,7 @@ Result<CoordinatorResponse> Coordinator::handle_propose_contract(std::string_vie
   out.kind = MessageKind::CONTRACT_RESULT;
   Status status = encode_contract_response(response, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_activate_contract(std::string_view key,
@@ -432,19 +459,19 @@ Result<CoordinatorResponse> Coordinator::handle_activate_contract(std::string_vi
                                                                   const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<ContractReferenceRequest> request =
       decode_contract_reference(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Result<WorkloadContract> activated =
       classifier_.activate_contract(request.value().contract, envelope.value().publisher);
   if (!activated) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(activated.code(), activated.message());
   }
   ContractResponse response;
@@ -453,17 +480,7 @@ Result<CoordinatorResponse> Coordinator::handle_activate_contract(std::string_vi
   out.kind = MessageKind::CONTRACT_RESULT;
   Status status = encode_contract_response(response, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_retire_contract(std::string_view key,
@@ -471,18 +488,18 @@ Result<CoordinatorResponse> Coordinator::handle_retire_contract(std::string_view
                                                                 const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<ContractReferenceRequest> request =
       decode_contract_reference(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Status status = classifier_.retire_contract(request.value().contract, envelope.value().publisher);
   if (!status) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(status.code, status.message);
   }
   CoordinatorResponse out;
@@ -491,17 +508,7 @@ Result<CoordinatorResponse> Coordinator::handle_retire_contract(std::string_view
   body.rendered = "contract " + request.value().contract.value() + " retired";
   status = encode_stats_response(body, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_register_flow(std::string_view key,
@@ -509,19 +516,19 @@ Result<CoordinatorResponse> Coordinator::handle_register_flow(std::string_view k
                                                               const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<RegisterFlowRequest> request =
       decode_register_flow(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Result<FlowRegistration> registration = classifier_.register_flow(
       request.value().key, request.value().generation, envelope.value().session);
   if (!registration) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(registration.code(), registration.message());
   }
   RegisterFlowResponse response;
@@ -533,7 +540,7 @@ Result<CoordinatorResponse> Coordinator::handle_register_flow(std::string_view k
   out.kind = MessageKind::REGISTER_FLOW_RESULT;
   Status status = encode_register_flow_response(response, out.payload);
   if (!status) return status;
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_publish_evidence(std::string_view key,
@@ -541,19 +548,19 @@ Result<CoordinatorResponse> Coordinator::handle_publish_evidence(std::string_vie
                                                                  const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<PublishEvidenceRequest> request =
       decode_publish_evidence(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Result<EvidenceSubmissionOutcome> outcome =
       classifier_.submit_evidence(envelope.value(), request.value().payload);
   if (!outcome) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(outcome.code(), outcome.message());
   }
   PublishEvidenceResponse response;
@@ -569,17 +576,7 @@ Result<CoordinatorResponse> Coordinator::handle_publish_evidence(std::string_vie
   out.kind = MessageKind::PUBLISH_EVIDENCE_RESULT;
   Status status = encode_publish_evidence_response(response, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_withdraw_evidence(std::string_view key,
@@ -587,19 +584,19 @@ Result<CoordinatorResponse> Coordinator::handle_withdraw_evidence(std::string_vi
                                                                   const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<WithdrawEvidenceRequest> request =
       decode_withdraw_evidence(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Status status =
       classifier_.withdraw_evidence(envelope.value(), request.value().evidence, request.value().reason);
   if (!status) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(status.code, status.message);
   }
   CoordinatorResponse out;
@@ -608,17 +605,7 @@ Result<CoordinatorResponse> Coordinator::handle_withdraw_evidence(std::string_vi
   body.rendered = "evidence " + request.value().evidence.value() + " withdrawn";
   status = encode_stats_response(body, out.payload);
   if (!status) return status;
-  if (options_.persist_on_mutation) {
-    // The durability point.  The acknowledgement is only produced after the effect is durable, so a
-    // caller that receives success knows the mutation survives the process.  Discarding this status
-    // would let a peer act on an acknowledgement for a change that was never committed.
-    const Status committed = persist();
-    if (!committed) {
-      stats_.messages_refused += 1;
-      return make_error_response(committed.code, committed.message);
-    }
-  }
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_revoke(std::string_view key,
@@ -626,19 +613,19 @@ Result<CoordinatorResponse> Coordinator::handle_revoke(std::string_view key,
                                                        const Frame& frame) {
   Result<SessionEnvelope> envelope = require_registered(key, session, frame);
   if (!envelope) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(envelope.code(), envelope.message());
   }
   Result<RevokeGenerationRequest> request =
       decode_revoke_generation(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   Status status = classifier_.revoke_generation(envelope.value(), request.value().flow_id,
                                                 request.value().generation, request.value().reason);
   if (!status) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(status.code, status.message);
   }
   CoordinatorResponse out;
@@ -647,7 +634,7 @@ Result<CoordinatorResponse> Coordinator::handle_revoke(std::string_view key,
   body.rendered = "flow generation revoked";
   status = encode_stats_response(body, out.payload);
   if (!status) return status;
-  return out;
+  return acknowledge(std::move(out));
 }
 
 Result<CoordinatorResponse> Coordinator::handle_classify(std::string_view key,
@@ -660,13 +647,13 @@ Result<CoordinatorResponse> Coordinator::handle_classify(std::string_view key,
   // handler did it, and the connection handler did nothing of the kind.
   const Status handshake = require_handshake(session, frame);
   if (!handshake) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(handshake.code, handshake.message);
   }
   Result<ClassifyRequest> request =
       decode_classify_request(frame.payload, CodecLimits::from(classifier_.policy().limits));
   if (!request) {
-    stats_.protocol_failures += 1;
+    bump(&CoordinatorStats::protocol_failures);
     return make_error_response(request.code(), request.message());
   }
   std::vector<ClassificationQuery> queries;
@@ -681,7 +668,7 @@ Result<CoordinatorResponse> Coordinator::handle_classify(std::string_view key,
   }
   Result<Classifier::BatchOutcome> outcome = classifier_.classify_batch(queries);
   if (!outcome) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(outcome.code(), outcome.message());
   }
   ClassifyResponse response;
@@ -712,7 +699,7 @@ Result<CoordinatorResponse> Coordinator::handle_stats(std::string_view key,
   (void)key;
   const Status handshake = require_handshake(session, frame);
   if (!handshake) {
-    stats_.messages_refused += 1;
+    bump(&CoordinatorStats::messages_refused);
     return make_error_response(handshake.code, handshake.message);
   }
   const Stats stats_value = stats();
@@ -768,16 +755,17 @@ Status Coordinator::persist() {
     return Status::failure(ErrorCode::NOT_RUNNING,
                            "no state path is configured; there is nothing to persist to");
   }
+  const std::lock_guard<std::mutex> one_at_a_time(persist_mutex_);
   Result<StateSnapshot> image = snapshot();
   if (!image) return image.status();
   Status status = write_snapshot_file(options_.state_path, image.value(), options_.snapshot_limits);
   if (!status) {
-    stats_.snapshot_failures += 1;
+    bump(&CoordinatorStats::snapshot_failures);
     logger_.error("snapshot write failed: " + status.message, {},
                   std::string(to_string(status.code)));
     return status;
   }
-  stats_.snapshots_written += 1;
+  bump(&CoordinatorStats::snapshots_written);
   return Status::success();
 }
 

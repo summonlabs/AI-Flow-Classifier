@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -38,6 +39,26 @@ namespace {
                              "; authority must be re-established");
 }
 
+// What the wire refuses is refused here as well: a longer text could be stored, but the state that
+// holds it could never be read again.
+[[nodiscard]] Status check_text(std::string_view what, std::string_view text) {
+  if (text.size() <= kMaxStringBytes) return Status::success();
+  return Status::failure(ErrorCode::CAPACITY_EXCEEDED,
+                         std::string(what) + " of " + std::to_string(text.size()) + " bytes exceeds the limit of " +
+                             std::to_string(kMaxStringBytes));
+}
+
+// A reason is printed into explanations, where a line break would read as another record.
+[[nodiscard]] Status check_reason(std::string_view reason) {
+  for (const char ch : reason) {
+    const auto byte = static_cast<unsigned char>(ch);
+    if (byte < 0x20U || byte == 0x7FU) {
+      return Status::failure(ErrorCode::MALFORMED_RECORD, "a reason may not contain a control character");
+    }
+  }
+  return check_text("a reason", reason);
+}
+
 }  // namespace
 
 SessionEnvelope make_session_envelope(const PublisherRegistration& registration, Tick tick) {
@@ -53,7 +74,8 @@ SessionEnvelope make_session_envelope(const PublisherRegistration& registration,
 }
 
 Classifier::Classifier(ClassifierOptions options)
-    : policy_(std::move(options.policy)),
+    : clock_(options.clock != nullptr ? options.clock : &default_clock()),
+      policy_(std::move(options.policy)),
       logger_(std::move(options.logger)),
       flows_(policy_.limits.effective().max_flows),
       publishers_(policy_.limits.effective().max_publishers,
@@ -69,8 +91,7 @@ Classifier::Classifier(ClassifierOptions options)
                  policy_.limits.effective().max_supersessions,
                  policy_.limits.effective().max_revocations),
       epoch_(options.epoch),
-      coordinator_boot_(options.coordinator_boot),
-      clock_(options.clock != nullptr ? options.clock : &default_clock()) {
+      coordinator_boot_(options.coordinator_boot) {
   policy_.limits = policy_.limits.effective();
   policy_ = ClassifierPolicy::canonicalize(policy_).value();
   policy_digest_ = compute_policy_digest(policy_);
@@ -179,24 +200,46 @@ Result<ClassifierPolicyGeneration> Classifier::set_policy(ClassifierPolicy polic
     if (!status) return status;
   }
   next.generation = ClassifierPolicyGeneration{generation};
-  policy_ = std::move(next);
-  policy_digest_ = compute_policy_digest(policy_);
+  adopt_policy(std::move(next));
   counters_.policy_updates += 1;
-  // The decision memo is keyed by policy generation, so it does not need clearing to
-  // be correct.  It is cleared anyway because the old entries can no longer be hit and
-  // holding them would be dead weight against a bounded budget.
-  decisions_.clear();
   logger_.info("classifier policy generation advanced to " + policy_.generation.to_string());
   return policy_.generation;
 }
 
-// --- publishers ------------------------------------------------------------
+Result<ClassifierPolicyGeneration> Classifier::restore_policy(ClassifierPolicy policy) {
+  if (!policy.generation.valid()) {
+    return Status::failure(ErrorCode::INVALID_ARGUMENT, "a restored policy carries its generation");
+  }
+  Result<ClassifierPolicy> canonical = ClassifierPolicy::canonicalize(std::move(policy));
+  if (!canonical) return canonical.status();
+  std::lock_guard<std::mutex> guard(mutex_);
+  adopt_policy(std::move(canonical).value());
+  logger_.info("classifier policy generation " + policy_.generation.to_string() + " restored");
+  return policy_.generation;
+}
+
+void Classifier::adopt_policy(ClassifierPolicy policy) {
+  policy_ = std::move(policy);
+  policy_digest_ = compute_policy_digest(policy_);
+  const ResourceLimits limits = policy_.limits.effective();
+  flows_.set_limits(limits.max_flows);
+  publishers_.set_limits(limits.max_publishers, limits.max_session_idle_ticks);
+  workloads_.set_limits(limits.max_workloads, limits.max_contracts, limits.max_pending_contracts);
+  evidence_.set_limits(limits.max_evidence_records, limits.max_evidence_per_flow, limits.max_flow_key_index);
+  decisions_.set_limits(limits.max_decisions_per_flow, limits.max_flow_key_index,
+                        limits.max_contradictions_per_flow, limits.max_supersessions, limits.max_revocations);
+  // The decision memo is keyed by policy generation, so it does not need clearing to
+  // be correct.  It is cleared anyway because the old entries can no longer be hit and
+  // holding them would be dead weight against a bounded budget.
+  decisions_.clear_memo();
+}
 
 Result<PublisherRegistration> Classifier::register_publisher(const PublisherId& id,
                                                              PublisherBootId boot,
                                                              EvidenceSource max_source,
                                                              const SessionId& session,
                                                              std::string description) {
+  if (const Status text = check_text("a publisher description", description); !text) return text;
   std::lock_guard<std::mutex> guard(mutex_);
   Result<PublisherRegistration> registration = publishers_.bind_session(id, boot, epoch_, coordinator_boot_, max_source, session,
                                  now(), std::move(description));
@@ -261,7 +304,10 @@ Status Classifier::heartbeat(const PublisherId& id, PublisherBootId boot) {
 
 std::uint32_t Classifier::expire_publisher_liveness() {
   std::lock_guard<std::mutex> guard(mutex_);
-  const Tick tick = now();
+  return sweep_liveness(now());
+}
+
+std::uint32_t Classifier::sweep_liveness(Tick tick) {
   const std::uint32_t changed = publishers_.expire_liveness(tick);
   if (changed != 0) {
     ++authority_sequence_;
@@ -289,6 +335,7 @@ Result<PublisherRegistration> Classifier::find_publisher(const PublisherId& id) 
 Result<WorkloadRecord> Classifier::declare_workload(const WorkloadId& id, const PublisherId& owner,
                                                     WorkloadGeneration generation,
                                                     std::string description) {
+  if (const Status text = check_text("a workload description", description); !text) return text;
   std::lock_guard<std::mutex> guard(mutex_);
   std::vector<WorkloadContract> retired;
   Result<WorkloadRecord> record = workloads_.declare_workload(
@@ -310,6 +357,7 @@ Result<WorkloadRecord> Classifier::declare_workload(const WorkloadId& id, const 
 }
 
 Result<WorkloadContract> Classifier::propose_contract(WorkloadContract contract) {
+  if (const Status text = check_text("a contract description", contract.description); !text) return text;
   std::lock_guard<std::mutex> guard(mutex_);
   return workloads_.propose_contract(std::move(contract), now());
 }
@@ -428,9 +476,7 @@ Result<FlowRecord> Classifier::find_flow_generation(const FlowId& id,
 
 // --- evidence --------------------------------------------------------------
 
-Result<EvidenceRecord> Classifier::admit_evidence(const SessionEnvelope& envelope,
-                                                  const EvidencePayload& payload,
-                                                  EvidenceSubmissionOutcome& outcome, Tick tick) {
+Result<PublisherRegistration> Classifier::require_live_session(const SessionEnvelope& envelope) const {
   if (envelope.epoch != epoch_) {
     return stale_epoch_status(envelope, epoch_);
   }
@@ -458,7 +504,8 @@ Result<EvidenceRecord> Classifier::admit_evidence(const SessionEnvelope& envelop
                                envelope.publisher_boot.to_string() + " but the live session is at " +
                                registration.value().boot.to_string());
   }
-  if (registration.value().session != envelope.session) {
+  const std::vector<SessionId>& open = registration.value().live_sessions;
+  if (envelope.session.empty() || std::find(open.begin(), open.end(), envelope.session) == open.end()) {
     return Status::failure(ErrorCode::UNAUTHENTICATED,
                            "session envelope does not match the authenticated session for " +
                                envelope.publisher.value());
@@ -469,6 +516,16 @@ Result<EvidenceRecord> Classifier::admit_evidence(const SessionEnvelope& envelop
                                envelope.publisher_boot.to_string() + " is " +
                                std::string(to_string(registration.value().state)));
   }
+  return registration;
+}
+
+Result<EvidenceRecord> Classifier::admit_evidence(const SessionEnvelope& envelope,
+                                                  const EvidencePayload& payload,
+                                                  EvidenceSubmissionOutcome& outcome, Tick tick) {
+  if (const Status text = check_text("an evidence topic", payload.metadata.topic); !text) return text;
+  if (const Status text = check_reason(payload.metadata.reason); !text) return text;
+  Result<PublisherRegistration> registration = require_live_session(envelope);
+  if (!registration) return registration.status();
 
   // The effective source is the weaker of the peer's claim and the session ceiling.
   const EvidenceSource ceiling = [&]() {
@@ -574,6 +631,14 @@ Result<EvidenceRecord> Classifier::admit_evidence(const SessionEnvelope& envelop
     }
   }
 
+  // A replay is refused before anything is touched.  Behind the flow registration it would already
+  // have replaced the flow incarnation, and with it the evidence of everybody else.
+  if (payload.evidence_generation <= registration.value().highest_generation) {
+    const Status replayed = publishers_.observe_evidence_generation(
+        envelope.publisher, envelope.publisher_boot, payload.evidence_generation);
+    if (!replayed) return replayed;
+  }
+
   // Flow binding.  The envelope's publisher may register a flow, but a flow
   // incarnation is a shared object: registering a *different* generation of a key that
   // another publisher already registered fences that publisher's evidence.  That is
@@ -636,7 +701,7 @@ Result<EvidenceRecord> Classifier::admit_evidence(const SessionEnvelope& envelop
   }
   record.accepted_seq = seq;
   record.accepted_tick = tick;
-  record.fresh_until = tick + window;
+  record.fresh_until = deadline_after(tick, window);
   record.semantic = payload.semantic;
   record.source = effective;
   record.state = EvidenceState::EVIDENCE_CURRENT;
@@ -720,10 +785,9 @@ Result<EvidenceSubmissionOutcome> Classifier::submit_evidence(const SessionEnvel
 
 Status Classifier::withdraw_evidence(const SessionEnvelope& envelope, const EvidenceId& id,
                                      std::string reason) {
+  if (const Status text = check_reason(reason); !text) return text;
   std::lock_guard<std::mutex> guard(mutex_);
-  if (envelope.epoch != epoch_) {
-    return stale_epoch_status(envelope, epoch_);
-  }
+  if (const auto session = require_live_session(envelope); !session) return session.status();
   Result<EvidenceRecord> record = evidence_.find(id);
   if (!record) {
     return Status::failure(ErrorCode::NOT_FOUND, "no evidence record " + id.value());
@@ -784,7 +848,7 @@ AuthorityContext Classifier::build_authority_context(Tick tick) const {
   context.tick = tick;
   for (const PublisherRegistration& registration : publishers_.registrations()) {
     context.known_publishers.insert(registration.id.value());
-    if (registration.state == PublisherState::LIVE) {
+    if (publishers_.is_live(registration.id, registration.boot)) {
       context.live_publisher_boots.insert(
           AuthorityContext::boot_key(registration.id, registration.boot));
     }
@@ -795,7 +859,12 @@ AuthorityContext Classifier::build_authority_context(Tick tick) const {
 Result<ClassificationResult> Classifier::classify(const ClassificationQuery& query) {
   std::lock_guard<std::mutex> guard(mutex_);
   counters_.classifications += 1;
+  const Tick tick = now();
+  (void)sweep_liveness(tick);
+  return classify_locked(query, tick);
+}
 
+Result<ClassificationResult> Classifier::classify_locked(const ClassificationQuery& query, Tick tick) {
   Result<FlowRecord> flow = flows_.find_by_key(query.flow_key);
   if (!flow) {
     return Status::failure(ErrorCode::UNKNOWN_FLOW,
@@ -827,11 +896,12 @@ Result<ClassificationResult> Classifier::classify(const ClassificationQuery& que
   input.flow.generation = generation;
   input.policy = policy_;
 
-  input.authority = build_authority_context(now());
+  input.authority = build_authority_context(tick);
   input.authority.authority_sequence = authority_sequence_;
   input.active_contracts = workloads_.active_contracts();
   input.workloads = workloads_.snapshot_workloads();
   input.generation_revoked = decisions_.is_revoked(input.flow.id, generation);
+  input.revocation_reason = decisions_.revocation_reason(input.flow.id, generation);
 
   Result<std::vector<EvidenceId>> ids = evidence_.evidence_for_flow(input.flow.id);
   if (ids) {
@@ -886,74 +956,14 @@ Result<Classifier::BatchOutcome> Classifier::classify_batch(
   BatchOutcome outcome;
   outcome.results.reserve(queries.size());
   outcome.statuses.reserve(queries.size());
+  const Tick tick = now();
+  (void)sweep_liveness(tick);
   for (const ClassificationQuery& query : queries) {
-    // The batch path re-enters classify() directly rather than through the public
-    // API, because the lock is already held.  This is the only place that happens and
-    // it is deliberate: taking the same mutex twice would deadlock, and releasing it
-    // between keys would make the batch non-atomic with respect to concurrent
-    // mutation.
-    Result<ClassificationResult> single = [&]() -> Result<ClassificationResult> {
-      Result<FlowRecord> flow = flows_.find_by_key(query.flow_key);
-      if (!flow) {
-        return Status::failure(ErrorCode::UNKNOWN_FLOW,
-                               "flow is not registered: " + query.flow_key.to_string());
-      }
-      FlowGeneration generation = query.flow_generation.value == 0 ? flow.value().generation
-                                                                  : query.flow_generation;
-      bool historical = generation != flow.value().generation;
-      if (historical) {
-        Result<FlowRecord> exact = flows_.find_generation(flow.value().id, generation);
-        if (!exact) {
-          return Status::failure(ErrorCode::UNKNOWN_FLOW,
-                                 "flow has no generation " + generation.to_string());
-        }
-      }
-
-      DecisionInput input;
-      input.flow = flow.value();
-      input.flow.generation = generation;
-      input.policy = policy_;
-      input.authority = build_authority_context(now());
-    input.authority.authority_sequence = authority_sequence_;
-      input.authority.authority_sequence = authority_sequence_;
-  input.authority.authority_sequence = authority_sequence_;
-      input.active_contracts = workloads_.active_contracts();
-      input.workloads = workloads_.snapshot_workloads();
-      input.generation_revoked = decisions_.is_revoked(input.flow.id, generation);
-      Result<std::vector<EvidenceId>> ids = evidence_.evidence_for_flow(input.flow.id);
-      if (ids) {
-        input.evidence.reserve(ids.value().size());
-        for (const EvidenceId& id : ids.value()) {
-          Result<EvidenceRecord> record = evidence_.find(id);
-          if (record) input.evidence.push_back(record.value());
-        }
-      }
-      const Digest256 evidence_digest = compute_evidence_set_digest(input);
-      DecisionKey memo_key;
-      memo_key.flow_id = input.flow.id;
-      memo_key.flow_generation = generation;
-      memo_key.evidence_digest = evidence_digest;
-      memo_key.policy_generation = policy_.generation;
-
-      ClassificationResult entry;
-      Classification memoized;
-      if (decisions_.memo_lookup(memo_key, memoized)) {
-        entry.classification = memoized;
-        entry.memo_hit = true;
-      } else {
-        entry.classification = engine_.decide(input);
-        decisions_.memo_store(memo_key, entry.classification);
-        decisions_.record(entry.classification);
-        counters_.contradictions += entry.classification.contradictions.size();
-      }
-      entry.historical = historical;
-      if (query.explain) {
-        entry.explanation = DecisionEngine::render_explanation(entry.classification, input);
-      }
-      counters_.classifications += 1;
-      return entry;
-    }();
-
+    // The batch path uses the logic of classify() rather than the public API, because the
+    // lock is already held: taking the same mutex twice would deadlock, and releasing it
+    // between keys would make the batch non-atomic with respect to concurrent mutation.
+    const Result<ClassificationResult> single = classify_locked(query, tick);
+    if (single) counters_.classifications += 1;
     if (single) {
       outcome.succeeded += 1;
       outcome.results.push_back(single.value());
@@ -971,10 +981,9 @@ Result<Classifier::BatchOutcome> Classifier::classify_batch(
 
 Status Classifier::revoke_generation(const SessionEnvelope& envelope, const FlowId& flow,
                                      FlowGeneration generation, std::string reason) {
+  if (const Status text = check_reason(reason); !text) return text;
   std::lock_guard<std::mutex> guard(mutex_);
-  if (envelope.epoch != epoch_) {
-    return stale_epoch_status(envelope, epoch_);
-  }
+  if (const auto session = require_live_session(envelope); !session) return session.status();
   Result<FlowRecord> record = flows_.find_generation(flow, generation);
   if (!record) {
     return Status::failure(ErrorCode::UNKNOWN_FLOW,
@@ -1068,6 +1077,8 @@ Result<std::string> Classifier::explain(const FlowKey& key, FlowGeneration gener
     input.workloads = workloads_.snapshot_workloads();
     input.generation_revoked =
         decisions_.is_revoked(input.flow.id, result.value().classification.flow_generation);
+    input.revocation_reason =
+        decisions_.revocation_reason(input.flow.id, result.value().classification.flow_generation);
     Result<std::vector<EvidenceId>> ids = evidence_.evidence_for_flow(input.flow.id);
     if (ids) {
       for (const EvidenceId& id : ids.value()) {
@@ -1113,6 +1124,10 @@ Status Classifier::restore(CoordinatorBootId boot, std::vector<PublisherRecord> 
     status = flows_.restore_flow(record);
     if (!status) return status;
   }
+  // In the order of their acceptance: that is the order in which the store evicts.
+  std::stable_sort(evidence.begin(), evidence.end(), [](const EvidenceRecord& a, const EvidenceRecord& b) {
+    return a.accepted_seq < b.accepted_seq;
+  });
   for (const EvidenceRecord& record : evidence) {
     status = evidence_.restore_record(record);
     if (!status) return status;

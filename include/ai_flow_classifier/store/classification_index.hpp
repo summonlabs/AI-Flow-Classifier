@@ -72,6 +72,23 @@ class ClassificationIndex {
         max_supersessions_(max_supersessions),
         max_revocations_(max_revocations) {}
 
+  // Adopts the bounds of a new policy.  Entries beyond them leave with the next one recorded.
+  void set_limits(std::uint32_t max_decisions_per_flow, std::uint32_t max_memo_entries,
+                  std::uint32_t max_contradictions, std::uint32_t max_supersessions,
+                  std::uint32_t max_revocations) noexcept {
+    max_decisions_per_flow_ = max_decisions_per_flow;
+    max_memo_entries_ = max_memo_entries;
+    max_contradictions_ = max_contradictions;
+    max_supersessions_ = max_supersessions;
+    max_revocations_ = max_revocations;
+  }
+
+  // Drops the memo and nothing else: history and revocations are authority, the memo is a cache.
+  void clear_memo();
+
+  // Why a generation is revoked, or nothing when it is not.
+  [[nodiscard]] std::string revocation_reason(const FlowId& flow, FlowGeneration generation) const;
+
   // Records a decision in history.  Returns the previous current decision for the
   // same (flow, generation) when this one replaces it, so the caller can report a
   // supersession.
@@ -124,6 +141,11 @@ class ClassificationIndex {
     std::deque<Classification> decisions;
     std::deque<ClassificationContradiction> contradictions;
   };
+
+  // Appends inside the bound.  A withdrawal of one record leaves the ring before a revocation of a
+  // generation does, because only the latter still decides anything.
+  void push_revocation(const RevocationRecord& record);
+  void push_supersession(const SupersessionRecord& record);
 
   std::unordered_map<Id128, FlowHistory> history_;
   std::unordered_map<std::string, Classification> memo_;

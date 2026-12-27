@@ -131,7 +131,7 @@ Result<ByteBuffer> encode_snapshot(const StateSnapshot& snapshot, const Snapshot
                                " bytes exceeds the configured bound");
   }
 
-  ByteBuffer out(kSnapshotHeaderBytes + body_bytes.size());
+  ByteBuffer out(kSnapshotHeaderBytes);
   std::memcpy(out.data() + kMagicOffset, kSnapshotMagic, sizeof(kSnapshotMagic));
   store_u16_le(out.data() + kFormatOffset, snapshot.format_version);
   store_u16_le(out.data() + kGenerationOffset, snapshot.persistence_generation);
@@ -142,12 +142,10 @@ Result<ByteBuffer> encode_snapshot(const StateSnapshot& snapshot, const Snapshot
   store_u64_le(out.data() + kWrittenAtOffset, snapshot.written_at_wall_millis);
   const auto digest = sha256(body_bytes.data(), body_bytes.size());
   std::memcpy(out.data() + kBodyDigestOffset, digest.data(), digest.size());
-  if (!body_bytes.empty()) {
-    std::memcpy(out.data() + kSnapshotHeaderBytes, body_bytes.data(), body_bytes.size());
-  }
   store_u32_le(out.data() + kHeaderChecksumOffset, 0U);
   const std::uint32_t checksum = crc32(out.data(), kSnapshotHeaderBytes);
   store_u32_le(out.data() + kHeaderChecksumOffset, checksum);
+  out.insert(out.end(), body_bytes.begin(), body_bytes.end());
   return out;
 }
 
@@ -326,6 +324,15 @@ Status write_snapshot_file(std::string_view path, const StateSnapshot& snapshot,
   image.written_at_wall_millis = wall_clock_unix_millis();
   Result<ByteBuffer> encoded = encode_snapshot(image, limits);
   if (!encoded) return encoded.status();
+  // An image that this build could not read back must never replace one that it can: the next start
+  // would refuse the file, and the state that was committed before would be gone.
+  const Result<StateSnapshot> readable =
+      decode_snapshot(encoded.value().data(), encoded.value().size(), limits);
+  if (!readable) {
+    return Status::failure(readable.code(),
+                           "snapshot was not written because it could not be read back: " +
+                               readable.message());
+  }
   return atomic_replace(path, encoded.value().data(), encoded.value().size());
 }
 
@@ -341,8 +348,13 @@ Result<std::uint32_t> recover_orphan_temporaries(std::string_view directory,
   if (!entries) return entries.status();
   std::uint32_t removed = 0;
   for (const std::string& name : entries.value()) {
-    if (name.find(prefix) == std::string::npos) continue;
-    if (name.find(".tmp-") == std::string::npos) continue;
+    // With a prefix only the temporaries of exactly that file are removed.  Another state file whose
+    // name merely contains the prefix may belong to a process that is writing it right now.
+    const std::size_t marker = name.find(".tmp-", prefix.size());
+    if (marker == std::string::npos) continue;
+    if (!prefix.empty() && (name.compare(0, prefix.size(), prefix) != 0 || marker != prefix.size())) {
+      continue;
+    }
     const std::string full = std::string(directory) + "/" + name;
     Status status = remove_file(full);
     if (status) ++removed;

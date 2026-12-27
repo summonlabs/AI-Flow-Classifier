@@ -143,14 +143,9 @@ void expect_class_is_admissible(const ClassificationResult& result,
 // True when the classification reports a class as current authority.  "Current" here
 // means the state the decision engine uses for a class that may be acted on now.
 [[nodiscard]] bool reports_current_class(const ClassificationResult& result) {
-  switch (result.classification.state) {
-    case aifc::ClassificationState::CURRENT:
-    case aifc::ClassificationState::CORROBORATED:
-    case aifc::ClassificationState::CONTRADICTED:
-      return true;
-    default:
-      return false;
-  }
+  return result.classification.state == aifc::ClassificationState::CURRENT ||
+         result.classification.state == aifc::ClassificationState::CORROBORATED ||
+         result.classification.state == aifc::ClassificationState::CONTRADICTED;
 }
 
 [[nodiscard]] aifc::EvidencePayload payload_for(const aifc::FlowRecord& flow,

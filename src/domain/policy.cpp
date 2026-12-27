@@ -170,7 +170,7 @@ const PortHint* ClassifierPolicy::find_port_hint(TransportProtocol transport,
 }
 
 Digest256 compute_policy_digest(const ClassifierPolicy& policy) {
-  BufferWriter writer(kMaxBlobBytes);
+  BufferWriter writer(kDigestInputBytes);
   Status status = writer.put_u8(2U);  // digest schema version
   // The generation is deliberately excluded: the digest exists to detect content
   // that changed while the generation did not.

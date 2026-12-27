@@ -137,13 +137,6 @@ struct Decoded {
   return encoded.value();
 }
 
-[[nodiscard]] ByteBuffer reference_image(std::size_t payload_size) {
-  const ByteBuffer payload = payload_of(payload_size, 0x5AU);
-  return encode_or_fail(reference_header(), payload, kMaxPayload,
-                        "the reference frame of " + std::to_string(payload_size) +
-                            " payload bytes");
-}
-
 void expect_code(const Decoded& decoded, ErrorCode expected, const std::string& context) {
   if (decoded.status.ok()) {
     AIFC_FAIL(context << ": expected " << aifc::to_string(expected)
@@ -214,15 +207,10 @@ void flip_bit(ByteBuffer& bytes, std::size_t offset, std::size_t bit) {
 }
 
 [[nodiscard]] bool code_is_documented_refusal(ErrorCode code) {
-  switch (code) {
-    case ErrorCode::MALFORMED_FRAME:
-    case ErrorCode::UNSUPPORTED_VERSION:
-    case ErrorCode::CAPACITY_EXCEEDED:
-    case ErrorCode::INTEGRITY_FAILURE:
-      return true;
-    default:
-      return false;
-  }
+  return code == ErrorCode::MALFORMED_FRAME ||
+         code == ErrorCode::UNSUPPORTED_VERSION ||
+         code == ErrorCode::CAPACITY_EXCEEDED ||
+         code == ErrorCode::INTEGRITY_FAILURE;
 }
 
 // The expectation for a single bit flip anywhere in a well-formed frame image.  It is

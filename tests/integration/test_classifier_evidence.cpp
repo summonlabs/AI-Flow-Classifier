@@ -47,13 +47,6 @@ namespace {
   return payload;
 }
 
-[[nodiscard]] aifc::ClassificationQuery query_for(const aifc::FlowKey& key) {
-  aifc::ClassificationQuery query;
-  query.flow_key = key;
-  query.accept_current_generation = true;
-  return query;
-}
-
 // The classifier measures freshness in ticks from its clock, and the default clock is a
 // monotonic millisecond source.  A surface that is not testing freshness therefore runs with a
 // window large enough that nothing can expire while it executes; the exact boundaries are pinned
@@ -339,7 +332,6 @@ AIFC_TEST("evidence/binding: citing a contract or workload the publisher does no
   aifc_test::Harness harness(steady_policy());
   const aifc_test::Harness::Peer owner = harness.add_peer(0U);
   const aifc_test::Harness::Peer stranger = harness.add_peer(1U);
-  const aifc::FlowKey key = aifc_test::synthetic_flow_key(2U);
   const aifc::FlowRecord flow = harness.register_flow(owner, 2U);
 
   const aifc::WorkloadRecord workload = harness.declare_workload(owner, 0U);

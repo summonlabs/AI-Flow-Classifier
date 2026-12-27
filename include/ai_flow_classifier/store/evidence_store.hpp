@@ -53,6 +53,14 @@ class EvidenceStore {
         max_per_flow_(max_per_flow),
         max_flow_index_(max_flow_index) {}
 
+  // Adopts the bounds of a new policy.  Records beyond them leave with the next insert.
+  void set_limits(std::uint32_t max_records, std::uint32_t max_per_flow,
+                  std::uint32_t max_flow_index) noexcept {
+    max_records_ = max_records;
+    max_per_flow_ = max_per_flow;
+    max_flow_index_ = max_flow_index;
+  }
+
   // Inserts a record that has already passed authority checks.  The store does not
   // decide authority; it enforces structure and bounds.  A record whose id already
   // exists with different content is DUPLICATE_IDENTITY, because silently replacing

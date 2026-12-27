@@ -67,7 +67,7 @@ class File {
   void close() noexcept;
 
  private:
-#if defined(AIFC_PLATFORM_WINDOWS)
+#if defined(_WIN32)  // also in a consumer, which has no definitions of this build
   using NativeHandle = void*;
   static constexpr NativeHandle kInvalidHandle = nullptr;
 #else

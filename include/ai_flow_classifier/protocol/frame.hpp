@@ -131,6 +131,9 @@ class FrameStream {
   // more bytes".
   Result<bool> next(Frame& frame);
   [[nodiscard]] std::size_t buffered() const noexcept { return size_; }
+  // How many bytes append() still takes.  A reader that asks its peer for no more than this can
+  // never be refused because the next frame follows directly behind the current one.
+  [[nodiscard]] std::size_t room() const noexcept { return buffer_.size() - size_; }
   [[nodiscard]] std::uint32_t max_payload() const noexcept { return max_payload_; }
   void clear() noexcept { size_ = 0; }
 

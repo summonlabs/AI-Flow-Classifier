@@ -18,6 +18,8 @@
 
 #if defined(AIFC_PLATFORM_WINDOWS)
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace aifc_test {
@@ -190,7 +192,13 @@ ScratchDirectory::ScratchDirectory(const std::string& name) {
     std::abort();
   }
   const std::uint64_t nonce = aifc::wall_clock_unix_millis();
-  path_ = (base / ("aifc-" + name + "-" + std::to_string(nonce))).string();
+#if defined(AIFC_PLATFORM_WINDOWS)
+  const unsigned long process = ::GetCurrentProcessId();
+#else
+  const auto process = static_cast<unsigned long>(::getpid());
+#endif
+  // Two processes that start in the same millisecond still get a directory each.
+  path_ = (base / ("aifc-" + name + "-" + std::to_string(nonce) + "-" + std::to_string(process))).string();
   const aifc::Status created = aifc::create_directories(path_);
   if (!created) {
     std::fprintf(stderr, "harness: cannot create scratch directory %s: %s\n", path_.c_str(),

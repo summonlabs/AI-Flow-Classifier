@@ -21,16 +21,22 @@ constexpr std::chrono::milliseconds kReceiveSlice{50};
 
 Channel::Channel(Channel&& other) noexcept
     : socket_(std::move(other.socket_)),
-      stream_(other.stream_.max_payload()),
+      // Bytes that have already been received belong to the connection, so they move with it.
+      stream_(std::move(other.stream_)),
       next_sequence_(other.next_sequence_),
-      stats_(other.stats_) {}
+      stats_(other.stats_),
+      peer_closed_(other.peer_closed_) {
+  other.stream_.clear();
+}
 
 Channel& Channel::operator=(Channel&& other) noexcept {
   if (this != &other) {
     socket_ = std::move(other.socket_);
-    stream_ = FrameStream(other.stream_.max_payload());
+    stream_ = std::move(other.stream_);
+    other.stream_.clear();
     next_sequence_ = other.next_sequence_;
     stats_ = other.stats_;
+    peer_closed_ = other.peer_closed_;
   }
   return *this;
 }
@@ -101,12 +107,16 @@ Result<Frame> Channel::receive(std::chrono::milliseconds timeout) {
       continue;
     }
     std::uint8_t chunk[16384];
-    Result<std::size_t> received = socket_.receive(chunk, sizeof(chunk));
+    // Only as much as the accumulator takes: what follows the current frame stays in the socket
+    // until there is room, instead of being refused as an oversized frame.
+    Result<std::size_t> received =
+        socket_.receive(chunk, std::min(sizeof(chunk), stream_.room()));
     if (!received) {
       stats_.receive_failures += 1;
       return received.status();
     }
     if (received.value() == 0) {
+      peer_closed_ = true;
       // A clean end of stream with a partial frame buffered is a truncated frame, which
       // is a defect on the peer's part rather than a normal close.
       if (stream_.buffered() != 0) {

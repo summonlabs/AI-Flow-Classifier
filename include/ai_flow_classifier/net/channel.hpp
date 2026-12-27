@@ -62,7 +62,13 @@ class Channel {
   // result because a channel has no non-blocking mode.
   Result<Frame> receive(std::chrono::milliseconds timeout);
 
+  // True once the peer has ended the stream.  receive() reports CONNECTION_CLOSED for this and for
+  // a window that merely passed; this is what tells the two apart.
+  [[nodiscard]] bool peer_closed() const noexcept { return peer_closed_; }
   Status shutdown_send();
+  // Ends every blocking call on the channel, also one that another thread is waiting in, and leaves
+  // the socket open for its owner to close.
+  void interrupt() noexcept { socket_.interrupt(); }
   void close() noexcept;
 
  private:
@@ -71,6 +77,7 @@ class Channel {
   mutable std::mutex send_mutex_;
   std::uint64_t next_sequence_ = 1;
   ChannelStats stats_{};
+  bool peer_closed_ = false;
 };
 
 }  // namespace aifc

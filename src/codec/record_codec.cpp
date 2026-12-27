@@ -38,6 +38,21 @@ constexpr std::uint8_t kPolicySchema = 1;
   return Status::success();
 }
 
+// Reads the count of a nested collection.  A count that the remaining bytes cannot hold is refused
+// here, before the caller reserves memory for records that are not there.
+[[nodiscard]] Result<std::uint32_t> get_record_count(BufferReader& reader, std::uint32_t max_count,
+                                                     std::size_t minimum_record_bytes) {
+  Result<std::uint32_t> count = reader.get_count(max_count);
+  if (!count) return count.status();
+  if (static_cast<std::size_t>(count.value()) > reader.remaining() / minimum_record_bytes) {
+    return Status::failure(ErrorCode::MALFORMED_RECORD,
+                           "declared collection count " + std::to_string(count.value()) +
+                               " cannot fit in the remaining " +
+                               std::to_string(reader.remaining()) + " bytes");
+  }
+  return count.value();
+}
+
 [[nodiscard]] Status encode_publisher_id(BufferWriter& writer, const PublisherId& id) {
   return writer.put_string(id.value());
 }
@@ -60,16 +75,6 @@ constexpr std::uint8_t kPolicySchema = 1;
                            "workload identity is not canonical: " + text.value());
   }
   return make_workload_id(text.value());
-}
-
-[[nodiscard]] Result<EvidenceId> decode_evidence_id(BufferReader& reader) {
-  Result<std::string> text = reader.get_string();
-  if (!text) return text.status();
-  if (!is_canonical_identity(text.value())) {
-    return Status::failure(ErrorCode::MALFORMED_RECORD,
-                           "evidence identity is not canonical: " + text.value());
-  }
-  return make_evidence_id(text.value());
 }
 
 [[nodiscard]] Result<ContractId> decode_contract_id(BufferReader& reader) {
@@ -163,12 +168,6 @@ constexpr std::uint8_t kPolicySchema = 1;
   if (!code) return code.status();
   if (code.value() > 9U) return EvidenceDisposition::REJECTED;
   return static_cast<EvidenceDisposition>(code.value());
-}
-
-[[nodiscard]] Result<TransportProtocol> decode_transport(BufferReader& reader) {
-  Result<std::uint8_t> code = reader.get_u8();
-  if (!code) return code.status();
-  return decode_transport_protocol(code.value());
 }
 
 }  // namespace
@@ -303,7 +302,6 @@ Status encode_evidence_record(BufferWriter& writer, const EvidenceRecord& record
 }
 
 Result<EvidenceRecord> decode_evidence_record(BufferReader& reader, const CodecLimits& limits) {
-  (void)limits;
   Status status = skip_version(reader, kEvidenceSchema, "evidence record");
   if (!status) return status;
   EvidenceRecord record;
@@ -382,7 +380,9 @@ Result<EvidenceRecord> decode_evidence_record(BufferReader& reader, const CodecL
   Result<Digest256> digest = decode_digest(reader);
   if (!digest) return digest.status();
   record.content_digest = digest.value();
-  Result<std::string> state_reason = reader.get_string();
+  // A reason is a text, not an identity.  A withdrawal reason up to the blob limit has been
+  // accepted and stored, so a reader that stops at the identity limit could not load that state.
+  Result<std::string> state_reason = reader.get_long_string(limits.max_blob_bytes);
   if (!state_reason) return state_reason.status();
   record.state_reason = state_reason.value();
 
@@ -612,7 +612,7 @@ Result<WorkloadContract> decode_contract(BufferReader& reader, const CodecLimits
   Result<bool> any_remote = reader.get_bool();
   if (!any_remote) return any_remote.status();
   contract.match_any_remote_address = any_remote.value();
-  Result<std::uint32_t> remote_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> remote_count = get_record_count(reader, limits.max_collection_count, 20);
   if (!remote_count) return remote_count.status();
   contract.remote_scope.reserve(remote_count.value());
   for (std::uint32_t i = 0; i < remote_count.value(); ++i) {
@@ -626,7 +626,7 @@ Result<WorkloadContract> decode_contract(BufferReader& reader, const CodecLimits
     std::copy(raw.value().begin(), raw.value().end(), address.bytes.begin());
     contract.remote_scope.push_back(address);
   }
-  Result<std::uint32_t> port_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> port_count = get_record_count(reader, limits.max_collection_count, 2);
   if (!port_count) return port_count.status();
   contract.local_port_scope.reserve(port_count.value());
   for (std::uint32_t i = 0; i < port_count.value(); ++i) {
@@ -776,7 +776,7 @@ Result<Classification> decode_classification(BufferReader& reader, const CodecLi
   if (!digest) return digest.status();
   classification.digest = digest.value();
 
-  Result<std::uint32_t> citation_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> citation_count = get_record_count(reader, limits.max_collection_count, 53);
   if (!citation_count) return citation_count.status();
   classification.citations.reserve(citation_count.value());
   for (std::uint32_t i = 0; i < citation_count.value(); ++i) {
@@ -817,13 +817,14 @@ Result<Classification> decode_classification(BufferReader& reader, const CodecLi
     Result<std::uint64_t> fresh_until = reader.get_u64();
     if (!fresh_until) return fresh_until.status();
     citation.fresh_until = fresh_until.value();
-    Result<std::string> detail = reader.get_string();
+    // The detail repeats the state reason of the cited record, so it has the same bound.
+    Result<std::string> detail = reader.get_long_string(limits.max_blob_bytes);
     if (!detail) return detail.status();
     citation.detail = detail.value();
     classification.citations.push_back(std::move(citation));
   }
 
-  Result<std::uint32_t> contradiction_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> contradiction_count = get_record_count(reader, limits.max_collection_count, 18);
   if (!contradiction_count) return contradiction_count.status();
   classification.contradictions.reserve(contradiction_count.value());
   for (std::uint32_t i = 0; i < contradiction_count.value(); ++i) {
@@ -876,7 +877,6 @@ Status encode_revocation(BufferWriter& writer, const RevocationRecord& record) {
 }
 
 Result<RevocationRecord> decode_revocation(BufferReader& reader, const CodecLimits& limits) {
-  (void)limits;
   Status status = skip_version(reader, kRevocationSchema, "revocation record");
   if (!status) return status;
   RevocationRecord record;
@@ -909,7 +909,7 @@ Result<RevocationRecord> decode_revocation(BufferReader& reader, const CodecLimi
   Result<std::uint64_t> tick = reader.get_u64();
   if (!tick) return tick.status();
   record.revoked_tick = tick.value();
-  Result<std::string> reason = reader.get_string();
+  Result<std::string> reason = reader.get_long_string(limits.max_blob_bytes);
   if (!reason) return reason.status();
   record.reason = reason.value();
   return record;
@@ -1088,7 +1088,7 @@ Result<ClassifierPolicy> decode_policy(BufferReader& reader, const CodecLimits& 
   limits_out.default_freshness_window = fields[24];
   limits_out.max_session_idle_ticks = fields[25];
 
-  Result<std::uint32_t> adapter_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> adapter_count = get_record_count(reader, limits.max_collection_count, 13);
   if (!adapter_count) return adapter_count.status();
   policy.heuristic_adapters.reserve(adapter_count.value());
   for (std::uint32_t i = 0; i < adapter_count.value(); ++i) {
@@ -1107,7 +1107,7 @@ Result<ClassifierPolicy> decode_policy(BufferReader& reader, const CodecLimits& 
     adapter.priority = priority.value();
     policy.heuristic_adapters.push_back(std::move(adapter));
   }
-  Result<std::uint32_t> hint_count = reader.get_count(limits.max_collection_count);
+  Result<std::uint32_t> hint_count = get_record_count(reader, limits.max_collection_count, 13);
   if (!hint_count) return hint_count.status();
   policy.port_hints.reserve(hint_count.value());
   for (std::uint32_t i = 0; i < hint_count.value(); ++i) {
@@ -1221,7 +1221,7 @@ std::string render_classification_json(const Classification& classification) {
     // escaped so that the rendering is always valid JSON.
     for (char ch : citation.detail) {
       if (ch == '"' || ch == '\\') out.push_back('\\');
-      if (ch == '\n' || ch == '\r' || ch == '\t') {
+      if (static_cast<unsigned char>(ch) < 0x20U) {
         out.push_back(' ');
         continue;
       }

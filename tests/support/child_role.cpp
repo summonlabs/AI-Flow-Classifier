@@ -11,7 +11,7 @@
 
 #include <cstddef>
 
-#if defined(_MSC_VER)
+#if defined(_WIN32)  // no weak definition is taken out of an archive there
 #define AIFC_WEAK
 #else
 #define AIFC_WEAK __attribute__((weak))

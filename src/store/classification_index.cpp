@@ -141,20 +141,50 @@ Status ClassificationIndex::record_contradiction(const FlowId& flow,
   return Status::success();
 }
 
-Status ClassificationIndex::record_supersession(const SupersessionRecord& record) {
-  if (supersessions_.size() >= static_cast<std::size_t>(max_supersessions_)) {
+void ClassificationIndex::push_supersession(const SupersessionRecord& record) {
+  if (max_supersessions_ == 0) return;
+  while (supersessions_.size() >= static_cast<std::size_t>(max_supersessions_)) {
     supersessions_.erase(supersessions_.begin());
   }
   supersessions_.push_back(record);
+}
+
+void ClassificationIndex::push_revocation(const RevocationRecord& record) {
+  if (max_revocations_ == 0) return;
+  while (revocations_.size() >= static_cast<std::size_t>(max_revocations_)) {
+    auto oldest = std::find_if(revocations_.begin(), revocations_.end(), [](const RevocationRecord& entry) {
+      return !entry.evidence_id.empty();
+    });
+    if (oldest == revocations_.end()) oldest = revocations_.begin();
+    revocations_.erase(oldest);
+  }
+  revocations_.push_back(record);
+}
+
+void ClassificationIndex::clear_memo() {
+  memo_.clear();
+  memo_order_.clear();
+  stats_.memo_entries = 0;
+}
+
+std::string ClassificationIndex::revocation_reason(const FlowId& flow,
+                                                   FlowGeneration generation) const {
+  for (auto record = revocations_.rbegin(); record != revocations_.rend(); ++record) {
+    if (record->flow_id == flow && record->flow_generation == generation && record->evidence_id.empty()) {
+      return record->reason;
+    }
+  }
+  return std::string();
+}
+
+Status ClassificationIndex::record_supersession(const SupersessionRecord& record) {
+  push_supersession(record);
   stats_.supersessions += 1;
   return Status::success();
 }
 
 Status ClassificationIndex::record_revocation(const RevocationRecord& record) {
-  if (revocations_.size() >= static_cast<std::size_t>(max_revocations_)) {
-    revocations_.erase(revocations_.begin());
-  }
-  revocations_.push_back(record);
+  push_revocation(record);
   stats_.revocations += 1;
   return Status::success();
 }
@@ -210,7 +240,8 @@ std::vector<Classification> ClassificationIndex::snapshot_classifications() cons
       out.push_back(classification);
     }
   }
-  std::sort(out.begin(), out.end(), [](const Classification& a, const Classification& b) {
+  // Stable: the decisions of one generation keep their order, and the last one is the latest.
+  std::stable_sort(out.begin(), out.end(), [](const Classification& a, const Classification& b) {
     if (a.flow_id != b.flow_id) return a.flow_id < b.flow_id;
     return a.flow_generation < b.flow_generation;
   });
@@ -230,18 +261,12 @@ Status ClassificationIndex::restore_classification(const Classification& classif
 }
 
 Status ClassificationIndex::restore_revocation(const RevocationRecord& record) {
-  if (revocations_.size() >= static_cast<std::size_t>(max_revocations_)) {
-    revocations_.erase(revocations_.begin());
-  }
-  revocations_.push_back(record);
+  push_revocation(record);
   return Status::success();
 }
 
 Status ClassificationIndex::restore_supersession(const SupersessionRecord& record) {
-  if (supersessions_.size() >= static_cast<std::size_t>(max_supersessions_)) {
-    supersessions_.erase(supersessions_.begin());
-  }
-  supersessions_.push_back(record);
+  push_supersession(record);
   return Status::success();
 }
 

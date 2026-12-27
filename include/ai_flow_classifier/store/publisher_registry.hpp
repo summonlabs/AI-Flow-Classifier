@@ -42,6 +42,12 @@ class PublisherRegistry {
   PublisherRegistry(std::uint32_t max_publishers, std::uint64_t idle_ticks)
       : max_publishers_(max_publishers), idle_ticks_(idle_ticks == 0 ? 1 : idle_ticks) {}
 
+  // Adopts the bounds of a new policy.  What is registered already stays registered.
+  void set_limits(std::uint32_t max_publishers, std::uint64_t idle_ticks) noexcept {
+    max_publishers_ = max_publishers;
+    idle_ticks_ = idle_ticks == 0 ? 1 : idle_ticks;
+  }
+
   // Binds an authenticated session to a publisher identity.
   //
   // The boot id is supplied by the caller from the *authenticated envelope*, not

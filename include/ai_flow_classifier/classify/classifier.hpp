@@ -160,6 +160,10 @@ class Classifier {
   [[nodiscard]] Digest256 policy_digest() const;
   Result<ClassifierPolicyGeneration> set_policy(ClassifierPolicy policy);
 
+  // Installs a policy that was in force before, with the generation it had.  Used on restart: under a
+  // generation of its own the same evidence would no longer give the same decision digest.
+  Result<ClassifierPolicyGeneration> restore_policy(ClassifierPolicy policy);
+
   // --- publishers ---------------------------------------------------------
   Result<PublisherRegistration> register_publisher(const PublisherId& id, PublisherBootId boot,
                                                    EvidenceSource max_source,
@@ -301,6 +305,14 @@ class Classifier {
   [[nodiscard]] std::uint64_t next_sequence() const;
 
  private:
+  // Puts a canonical policy in force, in the stores as well.
+  void adopt_policy(ClassifierPolicy policy);
+  // Ends the liveness of every incarnation that was silent for too long, and with it the authority
+  // of its evidence.
+  std::uint32_t sweep_liveness(Tick tick);
+  // Requires that the envelope belongs to a session that is open and live right now.
+  [[nodiscard]] Result<PublisherRegistration> require_live_session(const SessionEnvelope& envelope) const;
+  [[nodiscard]] Result<ClassificationResult> classify_locked(const ClassificationQuery& query, Tick tick);
   [[nodiscard]] AuthorityContext build_authority_context(Tick tick) const;
   Result<EvidenceRecord> admit_evidence(const SessionEnvelope& envelope,
                                         const EvidencePayload& payload,

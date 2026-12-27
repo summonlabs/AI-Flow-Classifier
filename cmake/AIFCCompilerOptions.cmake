@@ -97,7 +97,7 @@ function(aifc_configure_target target)
     target_compile_options(${target} PRIVATE ${AIFC_WARNING_FLAGS})
   endif()
 
-  if(MSVC)
+  if(WIN32)
     if(_type STREQUAL "INTERFACE_LIBRARY")
       target_compile_definitions(${target} INTERFACE
         NOMINMAX
@@ -111,8 +111,10 @@ function(aifc_configure_target target)
         _CRT_SECURE_NO_WARNINGS
         AIFC_PLATFORM_WINDOWS=1)
     endif()
-    set_target_properties(${target} PROPERTIES
-      MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    if(MSVC)
+      set_target_properties(${target} PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
   else()
     if(_type STREQUAL "INTERFACE_LIBRARY")
       target_compile_definitions(${target} INTERFACE AIFC_PLATFORM_POSIX=1)

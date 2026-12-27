@@ -52,6 +52,9 @@ class FlowRegistry {
 
   explicit FlowRegistry(std::uint32_t max_flows) : max_flows_(max_flows) {}
 
+  // Adopts the bound of a new policy.  What is registered already stays registered.
+  void set_limits(std::uint32_t max_flows) noexcept { max_flows_ = max_flows; }
+
   // Registers or renews a flow incarnation.
   //
   //   * A key that has never been seen creates generation 1 when requested with

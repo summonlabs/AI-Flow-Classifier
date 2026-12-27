@@ -62,12 +62,12 @@ Result<WorkloadRecord> WorkloadRegistry::declare_workload(
                                generation.to_string() + " was refused");
   }
   if (generation == record.generation) {
-    if (!description.empty()) record.description = std::move(description);
     if (record.state == WorkloadState::RETIRED) {
       return Status::failure(ErrorCode::STALE_GENERATION,
                              "workload " + id.value() + " is retired at generation " +
                                  generation.to_string());
     }
+    if (!description.empty()) record.description = std::move(description);
     return record;
   }
 
@@ -77,8 +77,9 @@ Result<WorkloadRecord> WorkloadRegistry::declare_workload(
   std::vector<WorkloadContract> retired;
   for (auto& contract_entry : contracts_) {
     WorkloadContract& contract = contract_entry.second;
+    // Proposals as well: they can never be activated again, and each holds one of the pending slots.
     if (contract.workload == id && contract.workload_generation < generation &&
-        contract.state == ContractState::ACTIVE) {
+        contract.state != ContractState::RETIRED) {
       contract.state = ContractState::RETIRED;
       contract.retired_tick = tick;
       retired.push_back(contract);
@@ -118,10 +119,11 @@ Status WorkloadRegistry::retire_workload(const WorkloadId& id, WorkloadGeneratio
                                entry->second.generation.to_string());
   }
   entry->second.state = WorkloadState::RETIRED;
+  entry->second.active_contract = ContractId{};
   entry->second.retired_tick = tick;
   for (auto& contract_entry : contracts_) {
     WorkloadContract& contract = contract_entry.second;
-    if (contract.workload == id && contract.state == ContractState::ACTIVE) {
+    if (contract.workload == id && contract.state != ContractState::RETIRED) {
       contract.state = ContractState::RETIRED;
       contract.retired_tick = tick;
       stats_.contracts_retired += 1;

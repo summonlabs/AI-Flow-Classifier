@@ -76,7 +76,7 @@ Digest256 compute_classification_digest(const Classification& classification) {
   // process* the decision was made (tick, epoch, boot) is excluded, which is what
   // makes the digest reproducible across a coordinator restart and across two
   // independent processes fed the same canonical evidence set.
-  BufferWriter writer(kMaxBlobBytes);
+  BufferWriter writer(kDigestInputBytes);
   Status status = writer.put_u8(2U);  // digest schema version
   if (status) status = writer.put_u64(classification.flow_id.hi);
   if (status) status = writer.put_u64(classification.flow_id.lo);

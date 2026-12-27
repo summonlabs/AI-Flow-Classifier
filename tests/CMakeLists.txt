@@ -48,7 +48,17 @@ set(AIFC_EXPECTED_TEST_SOURCES
   protocol/test_message_roundtrip.cpp
   multiprocess/test_publisher_processes.cpp
   multiprocess/test_coordinator_restart.cpp
-  scale/test_indexed_lookup.cpp)
+  scale/test_indexed_lookup.cpp
+  contract/test_contract_engine.cpp
+  contract/test_contract_stores.cpp
+  contract/test_contract_classifier.cpp
+  contract/test_contract_coordinator.cpp
+  contract/test_contract_codec.cpp
+  contract/test_contract_snapshot.cpp
+  contract/test_contract_files.cpp
+  contract/test_contract_transport.cpp
+  contract/test_contract_service.cpp
+  contract/test_contract_tools.cpp)
 
 set(AIFC_PRESENT_TEST_SOURCES "")
 set(AIFC_MISSING_TEST_SOURCES "")
@@ -83,6 +93,10 @@ foreach(test_source IN LISTS AIFC_PRESENT_TEST_SOURCES)
   target_include_directories(${test_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support")
   aifc_configure_target(${test_name})
   set_target_properties(${test_name} PROPERTIES OUTPUT_NAME "${test_name}")
+  if(test_name STREQUAL "test_contract_tools" AND TARGET ai-flow-classifier)
+    add_dependencies(${test_name} ai-flow-classifier)
+    target_compile_definitions(${test_name} PRIVATE AIFC_TOOL="$<TARGET_FILE:ai-flow-classifier>")
+  endif()
   add_test(NAME ${test_name} COMMAND ${test_name})
   # Each test runs in its own directory so that a test which writes state cannot collide with
   # another one running in parallel.

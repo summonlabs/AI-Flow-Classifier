@@ -27,6 +27,12 @@ inline constexpr Tick kTickNone = 0;
 // liveness, generation and epoch rules still apply in full.
 [[nodiscard]] inline Tick tick_none() noexcept { return kTickNone; }
 
+// The last tick a window that opens at tick covers.  A window that reaches past the end of time ends
+// there; it does not wrap around into the past.
+[[nodiscard]] constexpr Tick deadline_after(Tick tick, std::uint64_t window) noexcept {
+  return window > ~Tick{0} - tick ? ~Tick{0} : tick + window;
+}
+
 class TickSource {
  public:
   TickSource() = default;

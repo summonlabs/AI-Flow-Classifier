@@ -43,11 +43,9 @@ using aifc::Status;
 // opaque binding field as (transport << 16) | port.  It must match a hint the policy declares.
 constexpr std::uint16_t kHeuristicPort = 8443U;
 
-constexpr std::uint32_t kRecordBound = aifc::kMaxBlobBytes;
 constexpr std::uint64_t kKnownWallClock = 1'700'000'000'123ULL;
 
 // Header field offsets, restated so that a silent layout change is a test failure.
-constexpr std::size_t kMagicOffset = 0;
 constexpr std::size_t kFormatOffset = 4;
 constexpr std::size_t kGenerationOffset = 6;
 constexpr std::size_t kBodyLengthOffset = 8;

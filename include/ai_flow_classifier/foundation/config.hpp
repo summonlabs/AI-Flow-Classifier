@@ -56,6 +56,9 @@ inline constexpr std::uint32_t kMaxFramePayload = 4U * 1024U * 1024U;
 // Largest canonical record blob (workload contract, evidence metadata, ...).
 inline constexpr std::uint32_t kMaxBlobBytes = 64U * 1024U;
 
+// Bound of the canonical text a digest is computed over.  It never travels and is never stored, so
+// it is not a record: with the bound of a record, everything longer would share the empty digest.
+inline constexpr std::uint32_t kDigestInputBytes = 0xFFFFFFFFU;
 // Largest single canonical string (identifier, label, topic, reason, ...).
 inline constexpr std::uint32_t kMaxStringBytes = 512U;
 

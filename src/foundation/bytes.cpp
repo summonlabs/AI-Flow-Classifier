@@ -14,12 +14,6 @@ namespace {
 // by an explicit presence flag in the record that needs it.
 constexpr std::size_t kLengthPrefixBytes = 4;
 
-[[nodiscard]] Status too_large(std::string_view what, std::size_t length, std::uint32_t limit) {
-  return Status::failure(ErrorCode::CAPACITY_EXCEEDED,
-                         std::string(what) + " of " + std::to_string(length) +
-                             " bytes exceeds limit of " + std::to_string(limit));
-}
-
 }  // namespace
 
 Status BufferWriter::ensure(std::size_t extra) const {

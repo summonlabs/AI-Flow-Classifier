@@ -517,7 +517,6 @@ bool wait_for_current_citations(std::uint16_t port, const aifc::FlowKey& key, st
 
 }  // namespace
 
-extern int aifc_run_child_role(int argc, char** argv);
 int aifc_run_child_role(int argc, char** argv);
 
 int aifc_run_child_role(int argc, char** argv) {

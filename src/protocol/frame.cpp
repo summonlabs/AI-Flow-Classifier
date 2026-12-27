@@ -90,9 +90,22 @@ bool is_response_kind(MessageKind kind) noexcept {
     case MessageKind::PUBLISH_EVIDENCE_RESULT:
     case MessageKind::WITHDRAW_RESULT:
       return true;
-    default:
+    case MessageKind::HELLO:
+    case MessageKind::REGISTER_PUBLISHER:
+    case MessageKind::DECLARE_WORKLOAD:
+    case MessageKind::PROPOSE_CONTRACT:
+    case MessageKind::ACTIVATE_CONTRACT:
+    case MessageKind::RETIRE_CONTRACT:
+    case MessageKind::REGISTER_FLOW:
+    case MessageKind::PUBLISH_EVIDENCE:
+    case MessageKind::WITHDRAW_EVIDENCE:
+    case MessageKind::REVOKE_GENERATION:
+    case MessageKind::CLASSIFY:
+    case MessageKind::STATS_REQUEST:
+    case MessageKind::HEARTBEAT:
       return false;
   }
+  return false;
 }
 
 Result<ByteBuffer> encode_frame(const FrameHeader& header, const ByteBuffer& payload,

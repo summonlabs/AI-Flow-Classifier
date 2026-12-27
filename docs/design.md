@@ -156,8 +156,8 @@ before anything is reserved. This is the single most repeated pattern in the cod
 2. **No callback, sink, thread operation or *state* access happens while a lock is held, and no
    component hands out a reference to its locked state.** The logger copies its sink (the `Logger`
    value is copied, not shared), the coordinator handler *returns* a response value rather than
-   writing to a socket, and the service collects the channels to close under the lock and closes
-   them with the lock released.
+   writing to a socket, and the service only interrupts its connections under the lock, which never
+   blocks; each one is closed by the worker that serves it.
 3. Read-modify-write on shared state happens under one acquisition, never "read under a lock,
    release, then re-acquire to write".
 4. **A lock is not held across a blocking socket write.** `Channel::send` serialises frame writes on
@@ -207,6 +207,7 @@ at the call site can avoid.
 | `CoordinatorService::worker_loop` | Waits, pops under the lock, releases, then serves. | The wait predicate covers the stop flag, so a stop with an empty queue wakes every worker. |
 | `CoordinatorService::stop` | Closes the listener, drains, closes connections, then joins. | **No join happens while the mutex is held.** Joining while holding a lock the workers need is the classic shutdown deadlock; the joins are outside every critical section. |
 | `Coordinator::handle` | Dispatches to handlers that call the classifier and return a `CoordinatorResponse` value. | No socket is written from inside a handler, so a slow or blocked peer cannot hold a coordinator lock. |
+| `Coordinator::persist` | Holds the persist mutex from taking the image until it is on disk; the classifier lock and the counter lock are taken inside it, one after the other. | Without it two mutations could write their images in the wrong order, and an acknowledged one would be missing from the file. Nothing takes the persist mutex while holding another lock. |
 | `Channel::send` | Serialises frame writes on a send mutex. | The sequence number advances only after a successful write, so a failed send does not consume a sequence number. No other lock is taken inside. |
 | `Atomic_replace` | Writes, flushes durably, closes, then renames. | The file handle is closed before the rename, which is required on Windows. No lock is involved. |
 | `Logger` | Copies the sink into the `Logger` value. | Invoking a sink cannot deadlock against a logger lock because there is no logger lock. |

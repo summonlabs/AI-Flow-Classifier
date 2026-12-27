@@ -513,7 +513,6 @@ std::size_t published_count(const aifc_test::ChildProcess& child) {
 
 }  // namespace
 
-extern int aifc_run_child_role(int argc, char** argv);
 int aifc_run_child_role(int argc, char** argv);
 
 int aifc_run_child_role(int argc, char** argv) {

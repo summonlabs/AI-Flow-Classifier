@@ -15,8 +15,8 @@
 #if defined(AIFC_PLATFORM_WINDOWS)
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include <mstcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -36,6 +36,14 @@ constexpr NativeSocket kBadSocket = INVALID_SOCKET;
 #else
 using NativeSocket = int;
 constexpr NativeSocket kBadSocket = -1;
+#endif
+
+#if defined(MSG_NOSIGNAL)
+// A peer that is gone is an error of this one send.  Without the flag POSIX raises SIGPIPE, which
+// ends the whole process.
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
 #endif
 
 std::atomic<std::uint32_t> g_acquire_count{0};
@@ -87,6 +95,30 @@ std::mutex g_subsystem_mutex;
   return std::string(std::strerror(errno));
 #endif
 }
+
+// The operating system counts these per call, so every success needs exactly one release.
+[[nodiscard]] bool load_socket_library() noexcept {
+#if defined(AIFC_PLATFORM_WINDOWS)
+  WSADATA data{};
+  return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+#else
+  return true;
+#endif
+}
+
+void unload_socket_library() noexcept {
+#if defined(AIFC_PLATFORM_WINDOWS)
+  (void)::WSACleanup();
+#endif
+}
+
+// Gives one subsystem reference back on every way out of a scope.
+struct SubsystemReference {
+  SubsystemReference() = default;
+  SubsystemReference(const SubsystemReference&) = delete;
+  SubsystemReference& operator=(const SubsystemReference&) = delete;
+  ~SubsystemReference() { SocketSubsystem::release(); }
+};
 
 void close_native(NativeSocket socket) noexcept {
   if (socket == kBadSocket) return;
@@ -162,10 +194,9 @@ Socket Socket::adopt(std::uintptr_t handle) noexcept {
 }
 
 Result<Socket> Socket::create() {
-  // Creates a descriptor without taking a subsystem reference.  The reference belongs to whoever owns
-  // the socket's lifetime -- listen_loopback and connect_loopback each take exactly one and hand it to
-  // the socket -- because taking one here and another in the caller is how the process ended up
-  // holding two references per connection and never settling back to zero.
+  // Creates a descriptor without taking a subsystem reference: those are counted per component, and
+  // the caller already holds one.  The socket keeps the library itself loaded instead, so it stays
+  // usable when that component releases its reference first.
   if (!SocketSubsystem::acquired()) {
     return Status::failure(ErrorCode::NOT_RUNNING,
                            "the socket subsystem has not been acquired; call "
@@ -175,19 +206,24 @@ Result<Socket> Socket::create() {
   if (handle == kBadSocket) {
     return Status::failure(last_socket_error(), "socket() failed: " + describe_socket_error());
   }
-  return Socket::adopt(from_native(handle));
+  Socket socket = Socket::adopt(from_native(handle));
+  socket.holds_library_ = load_socket_library();
+  return socket;
 }
 
 Socket::~Socket() { close(); }
 
 Socket::Socket(Socket&& other) noexcept
-    : handle_(other.handle_), holds_subsystem_(other.holds_subsystem_) {
+    : holds_subsystem_(other.holds_subsystem_),
+      holds_library_(other.holds_library_),
+      handle_(other.handle_) {
   // The subsystem reference moves with the descriptor.  Dropping it here would release a reference
   // the new owner still needs, and the process would tear Winsock down underneath a live socket --
   // which surfaces as WSAENOTINITIALISED (10093) on the next operation, not as anything that points
   // at the move.
   other.handle_ = kInvalidHandle;
   other.holds_subsystem_ = false;
+  other.holds_library_ = false;
 }
 
 Socket& Socket::operator=(Socket&& other) noexcept {
@@ -195,8 +231,10 @@ Socket& Socket::operator=(Socket&& other) noexcept {
     close();
     handle_ = other.handle_;
     holds_subsystem_ = other.holds_subsystem_;
+    holds_library_ = other.holds_library_;
     other.handle_ = kInvalidHandle;
     other.holds_subsystem_ = false;
+    other.holds_library_ = false;
   }
   return *this;
 }
@@ -211,12 +249,27 @@ void Socket::close() noexcept {
   }
   close_native(to_native(handle_));
   handle_ = kInvalidHandle;
+  if (holds_library_) {
+    unload_socket_library();
+    holds_library_ = false;
+  }
   if (holds_subsystem_) {
     // The subsystem reference is released only after the descriptor is gone, so the process is
     // never left with a live socket and a torn-down subsystem.
     SocketSubsystem::release();
     holds_subsystem_ = false;
   }
+}
+
+void Socket::interrupt() noexcept {
+  if (!valid()) return;
+#if defined(AIFC_PLATFORM_WINDOWS)
+  (void)::shutdown(to_native(handle_), SD_BOTH);
+  // Shutting down does not wake a call that is already waiting here; cancelling its request does.
+  (void)::CancelIoEx(reinterpret_cast<HANDLE>(handle_), nullptr);
+#else
+  (void)::shutdown(to_native(handle_), SHUT_RDWR);
+#endif
 }
 
 Status Socket::shutdown_send() {
@@ -344,7 +397,7 @@ Result<std::size_t> Socket::send(const std::uint8_t* data, std::size_t length) {
     const std::size_t remaining = length - written;
     const int chunk = remaining > (1U << 20) ? static_cast<int>(1U << 20) : static_cast<int>(remaining);
     const int sent =
-        ::send(to_native(handle_), reinterpret_cast<const char*>(data + written), chunk, 0);
+        ::send(to_native(handle_), reinterpret_cast<const char*>(data + written), chunk, kSendFlags);
     if (sent > 0) {
       written += static_cast<std::size_t>(sent);
       continue;
@@ -440,15 +493,14 @@ void TcpListener::close() noexcept {
 }
 
 Result<TcpListener> TcpListener::listen_loopback(std::uint16_t port, std::uint32_t backlog) {
+  // One reference while the listener is set up; after that its socket keeps the library loaded.
+  const Status acquired = SocketSubsystem::acquire();
+  if (!acquired) return acquired;
+  const SubsystemReference reference;
   Result<Socket> created = Socket::create();
-  if (!created) {
-    const Status failure = created.status();
-    SocketSubsystem::release();
-    return failure;
-  }
+  if (!created) return created.status();
   TcpListener listener;
   listener.socket_ = std::move(created).value();
-  listener.socket_.owns_subsystem(true);
   const NativeSocket handle = to_native(listener.socket_.native_handle());
 
   const int reuse = 1;
@@ -535,11 +587,11 @@ Result<Socket> TcpListener::accept(std::chrono::milliseconds timeout) {
 // --- connect ---------------------------------------------------------------
 
 Result<Socket> connect_loopback(std::uint16_t port) {
-  // One reference for the whole connection attempt.  Leaning on the temporary inside Socket::create
-  // would mean the process leaves Winsock while the connected socket is still in use, which is a
-  // lifetime that no call site can see.
+  // One reference for the connection attempt.  The connected socket itself keeps the library
+  // loaded, see Socket::create.
   const Status acquired = SocketSubsystem::acquire();
   if (!acquired) return acquired;
+  const SubsystemReference reference;
   std::string last_detail = "connection was never attempted";
   ErrorCode last_code = ErrorCode::UNREACHABLE;
   for (std::uint16_t attempt = 0; attempt < kConnectAttempts; ++attempt) {
@@ -551,6 +603,16 @@ Result<Socket> connect_loopback(std::uint16_t port) {
     address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     const NativeSocket handle = to_native(socket.native_handle());
+#if defined(AIFC_PLATFORM_WINDOWS)
+    // Windows repeats a refused connection for about two seconds before it reports it.  This loop
+    // does the retrying, so each attempt is a single one.
+    TCP_INITIAL_RTO_PARAMETERS once{};
+    once.Rtt = TCP_INITIAL_RTO_UNSPECIFIED_RTT;
+    once.MaxSynRetransmissions = TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS;
+    DWORD returned = 0;
+    (void)::WSAIoctl(handle, SIO_TCP_INITIAL_RTO, &once, sizeof(once), nullptr, 0, &returned,
+                     nullptr, nullptr);
+#endif
     if (::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
       (void)socket.set_no_delay(true);
       return socket;
@@ -561,7 +623,6 @@ Result<Socket> connect_loopback(std::uint16_t port) {
       std::this_thread::sleep_for(kConnectRetryDelay);
     }
   }
-  SocketSubsystem::release();
   return Status::failure(last_code == ErrorCode::OK ? ErrorCode::UNREACHABLE : last_code,
                          "connect to loopback port " + std::to_string(port) +
                              " failed after " + std::to_string(kConnectAttempts) +

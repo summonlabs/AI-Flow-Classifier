@@ -67,7 +67,7 @@ Result<FlowRegistration> FlowRegistry::register_flow(const FlowKey& key,
     // The caller is asking for a fresh incarnation without naming it.  Generation
     // zero is never a valid incarnation, so it can safely mean "next".
     generation.value = highest_known + 1;
-    if (generation.value == 0) {
+    if (generation.value > kMaxAcceptableGeneration) {
       return Status::failure(ErrorCode::COUNTER_EXHAUSTED, "flow generation space exhausted");
     }
   }
